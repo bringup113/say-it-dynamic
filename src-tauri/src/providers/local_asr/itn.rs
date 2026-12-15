@@ -117,7 +117,7 @@ fn build_protected_mask(chars: &[char]) -> Vec<bool> {
 
 /// 解析标准中文整数（如 `零`、`十五`、`二百零五`、`三千五`、`两万五千`、`一亿二千万`）。
 /// 返回 `None` 表示不是合法的中文整数结构（例如孤立的 `百`、`千`、`万`、`亿`）。
-fn parse_cn_integer(chars: &[char]) -> Option<u64> {
+pub(crate) fn parse_cn_integer(chars: &[char]) -> Option<u64> {
     if chars.is_empty() {
         return None;
     }

@@ -804,6 +804,10 @@ function normalizeSmartTemplateTrash(stored: unknown): DeletedSmartTextTemplate[
     .map((entry) => ({ ...entry, template: { ...entry.template } }));
 }
 
+function normalizeDisabledCommands(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((key): key is string => typeof key === "string") : [];
+}
+
 export function normalizeQuickSnippets(stored: unknown): QuickSnippet[] {
   if (!Array.isArray(stored)) return [];
   const seen = new Set<string>();
@@ -858,6 +862,7 @@ export interface DictPrefs extends DspParams {
   localRules: LocalRule[];
   snippetsEnabled: boolean;
   snippetsHomophoneMatch: boolean;
+  dynamicCommandsDisabled: string[];
   snippets: QuickSnippet[];
   smartProcessingEnabled: boolean;
   smartLlmProviderId: string;
@@ -920,6 +925,7 @@ function defaults(): DictPrefs {
     localRules: defaultLocalRules(),
     snippetsEnabled: true,
     snippetsHomophoneMatch: true,
+    dynamicCommandsDisabled: [],
     snippets: [],
     smartProcessingEnabled: false,
     smartLlmProviderId: "default",
@@ -1004,6 +1010,7 @@ function readStored(): DictPrefs {
   base.localRules = mergeLocalRules(base.localRules);
   base.snippetsEnabled = base.snippetsEnabled !== false;
   base.snippetsHomophoneMatch = base.snippetsHomophoneMatch !== false;
+  base.dynamicCommandsDisabled = normalizeDisabledCommands(base.dynamicCommandsDisabled);
   base.snippets = normalizeQuickSnippets(base.snippets);
   base.smartPolishLevels = normalizePolishLevels(base.smartPolishLevels);
   base.smartSceneAppOverrides = normalizeSceneAppOverrides(base.smartSceneAppOverrides);
@@ -1174,6 +1181,7 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
   next.snippetsHomophoneMatch = typeof storedSnippetsHomophoneMatch === "boolean"
     ? storedSnippetsHomophoneMatch
     : true;
+  next.dynamicCommandsDisabled = normalizeDisabledCommands(value.dynamicCommandsDisabled);
   next.snippets = normalizeQuickSnippets(storedSnippets);
   next.smartPolishLevels = normalizePolishLevels(value.smartPolishLevels);
   next.smartSceneAppOverrides = normalizeSceneAppOverrides(value.smartSceneAppOverrides);
@@ -1229,6 +1237,8 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
     JSON.stringify(storedAutoIntentDisabled) !== JSON.stringify(next.smartAutoIntentDisabled) ||
     JSON.stringify(storedAutoIntentBlockedApps ?? []) !== JSON.stringify(next.smartAutoIntentBlockedApps) ||
     JSON.stringify(storedLocalRules ?? []) !== JSON.stringify(next.localRules) ||
+    (value.dynamicCommandsDisabled !== undefined &&
+      JSON.stringify(value.dynamicCommandsDisabled) !== JSON.stringify(next.dynamicCommandsDisabled)) ||
     (storedSnippets !== undefined && JSON.stringify(storedSnippets) !== JSON.stringify(next.snippets))
   );
 }

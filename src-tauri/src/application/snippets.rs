@@ -4,6 +4,8 @@
 //! - 触发词自动并入热词下发，从源头降低 ASR 听错概率；
 //! - 内置输入法侧复用同一份短语库，支持自定义打字短码（首位候选）与触发词全拼/简拼。
 
+mod dynamic;
+
 use std::sync::{OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -90,6 +92,7 @@ pub(crate) struct SnippetMatchResult {
 pub(crate) enum VoiceMatchKind {
     Exact,
     Homophone,
+    Dynamic,
 }
 
 impl VoiceMatchKind {
@@ -97,6 +100,7 @@ impl VoiceMatchKind {
         match self {
             Self::Exact => "exact",
             Self::Homophone => "homophone",
+            Self::Dynamic => "dynamic",
         }
     }
 }
@@ -486,20 +490,41 @@ where
     out
 }
 
-/// 纯内存语音整句匹配（不触碰剪贴板，可在异步热路径及切态之前安全同步调用）。
-/// 返回 `(原始模板正文, 命中的主触发词, 匹配类型)`。
+pub(crate) struct VoiceExpansion {
+    pub(crate) content: String,
+    pub(crate) kind: VoiceMatchKind,
+    snippet_id: Option<String>,
+    trigger: Option<String>,
+}
+
+/// 原文和本地数字规范化结果都先匹配用户短语。动态指令只看完整原文，避免规范化改变金额或单位。
 pub(crate) fn match_voice_snippet_template(
     raw_text: &str,
+    normalized: Option<&str>,
     snippets: &[QuickSnippet],
-    snippets_enabled: bool,
     homophone_enabled: bool,
-) -> Option<(String, String, VoiceMatchKind)> {
-    if !snippets_enabled || snippets.is_empty() {
-        return None;
+    disabled: &[String],
+) -> Option<VoiceExpansion> {
+    if !snippets.is_empty() {
+        let guard = shared_pinyin_table().read().ok()?;
+        let lookup = |text: &str| match_voice_snippet(text, snippets, homophone_enabled, &guard);
+        if let Some((matched, kind)) = lookup(raw_text).or_else(|| {
+            normalized.filter(|s| *s != raw_text).and_then(lookup)
+        }) {
+            return Some(VoiceExpansion {
+                content: matched.content.clone(),
+                kind,
+                snippet_id: Some(matched.id.clone()),
+                trigger: Some(matched.trigger.clone()),
+            });
+        }
     }
-    let guard = shared_pinyin_table().read().ok()?;
-    let (matched, kind) = match_voice_snippet(raw_text, snippets, homophone_enabled, &guard)?;
-    Some((matched.content.clone(), matched.trigger.clone(), kind))
+    dynamic::expand(raw_text, disabled).map(|content| VoiceExpansion {
+        content,
+        kind: VoiceMatchKind::Dynamic,
+        snippet_id: None,
+        trigger: None,
+    })
 }
 
 /// 收集已启用快捷短语的触发词与较短别名，供全局热词下发时自动合并，提升触发词识别命中率。
@@ -529,20 +554,26 @@ pub(crate) fn test_quick_snippet_match(
     input: String,
     snippets: Vec<QuickSnippet>,
     homophone_enabled: bool,
-    _state: tauri::State<'_, RuntimeState>,
+    dynamic_commands_disabled: Vec<String>,
+    itn_model: Option<String>,
+    state: tauri::State<'_, RuntimeState>,
 ) -> Result<SnippetMatchResult, String> {
-    let guard = shared_pinyin_table()
-        .read()
-        .map_err(|_| "拼音表锁失败".to_string())?;
-    if let Some((matched, kind)) =
-        match_voice_snippet(&input, &snippets, homophone_enabled, &guard)
-    {
+    let normalized = itn_model
+        .filter(|model| crate::commands::asr::is_local_asr_model(&state, model))
+        .map(|_| crate::providers::local_asr::apply_chinese_itn(&input));
+    if let Some(hit) = match_voice_snippet_template(
+        &input,
+        normalized.as_deref(),
+        &snippets,
+        homophone_enabled,
+        &dynamic_commands_disabled,
+    ) {
         return Ok(SnippetMatchResult {
             matched: true,
-            snippet_id: Some(matched.id.clone()),
-            trigger: Some(matched.trigger.clone()),
-            match_kind: Some(kind.as_str().to_string()),
-            output: render_snippet_content(&matched.content),
+            snippet_id: hit.snippet_id,
+            trigger: hit.trigger,
+            match_kind: Some(hit.kind.as_str().to_string()),
+            output: render_snippet_content(&hit.content),
         });
     }
     // 同步支持在试一试里直接输入打字短码测试预览
@@ -675,5 +706,28 @@ mod tests {
         });
         let terms = collect_snippet_hotwords(&prefs);
         assert_eq!(terms, vec!["开票信息", "开发票"]);
+    }
+
+    #[test]
+    fn fixed_triggers_take_priority_over_dynamic_commands() {
+        let list = [sample_snippet("1", "100乘以100", &[], "", "自定义结果")];
+        let resolve = |input: &str, normalized: Option<&str>, disabled: &[String]| {
+            match_voice_snippet_template(input, normalized, &list, false, disabled)
+                .map(|m| (m.content, m.kind))
+        };
+        assert_eq!(
+            resolve("100乘以100", None, &[]),
+            Some(("自定义结果".into(), VoiceMatchKind::Exact))
+        );
+        assert_eq!(
+            resolve("一百乘以一百", Some("100乘以100"), &[]),
+            Some(("自定义结果".into(), VoiceMatchKind::Exact))
+        );
+        assert_eq!(
+            resolve("100加100", None, &[]),
+            Some(("100 + 100 = 200".into(), VoiceMatchKind::Dynamic))
+        );
+        assert_eq!(resolve("100加100", None, &["arithmetic".into()]), None);
+        assert_eq!(resolve("今天买了100加100的套餐", None, &[]), None);
     }
 }

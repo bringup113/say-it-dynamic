@@ -1,3 +1,13 @@
+## SayIt with dynamic voice shortcuts
+
+This unofficial fork is maintained by [bringup113](https://github.com/bringup113). It builds on [SayIt by henjicc and contributors](https://github.com/henjicc/say-it) at [a3cc9c9c](https://github.com/henjicc/say-it/tree/a3cc9c9c01bd0a0ce756232967d3be93e2a03e59). Thanks to the original authors and contributors. This fork retains the upstream copyright notices and commit history and is distributed under [GNU GPL v3](LICENSE).
+
+On December 15, 2026, this fork added seven types of Chinese voice shortcuts for arithmetic, percentages and discounts, financial amounts in Chinese characters, Chinese numerals, unit conversion, number formatting, and dates. Fixed phrases take priority. When a full utterance matches a dynamic command, SayIt computes the result locally and skips AI polishing. For example, “2012年12月1日转为英文缩写” produces “Dec 1, 2012”.
+
+The documentation and download links below refer to the upstream project. Get this fork's source from [say-it-dynamic](https://github.com/bringup113/say-it-dynamic).
+
+---
+
 <div align="center">
   <img src="docs/images/icon.png" width="96" height="96" alt="SayIt Logo">
 

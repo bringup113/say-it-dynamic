@@ -23,6 +23,7 @@ describe("QuickSnippetsPanel", () => {
         ...current,
         snippetsEnabled: true,
         snippetsHomophoneMatch: true,
+        dynamicCommandsDisabled: [],
         snippets: [],
       },
     });
@@ -82,5 +83,22 @@ describe("QuickSnippetsPanel", () => {
 
     fireEvent.compositionEnd(codeInput, { currentTarget: { value: "ni'hao" } });
     expect(codeInput.value).toBe("nihao");
+  });
+
+  it("previews a dynamic command without fixed snippets and respects its switch", async () => {
+    cmdMock.mockImplementation(async (command, args) => {
+      if (command !== "test_quick_snippet_match") return;
+      return args.dynamicCommandsDisabled.includes("money")
+        ? { matched: false }
+        : { matched: true, matchKind: "dynamic", output: "壹万叁仟柒佰元整" };
+    });
+    render(<QuickSnippetsPanel />);
+    fireEvent.change(screen.getByLabelText("测试快捷短语匹配"), {
+      target: { value: "13700转为大写" },
+    });
+    expect(await screen.findByText("壹万叁仟柒佰元整")).toBeTruthy();
+    fireEvent.click(screen.getByRole("switch", { name: "中文财务金额大写" }));
+    expect(await screen.findByText(/未命中快捷短语/)).toBeTruthy();
+    expect(useDictPrefs.getState().prefs.dynamicCommandsDisabled).toEqual(["money"]);
   });
 });

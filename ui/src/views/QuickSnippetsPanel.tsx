@@ -19,11 +19,21 @@ import {
   type QuickSnippet,
 } from "@/store/useDictPrefs";
 
+const dynamicCommands = [
+  ["arithmetic", "100乘以100 → 100 × 100 = 10000"],
+  ["percent", "5000打八五折 → 5000 × 85% = 4250"],
+  ["money", "把17200转换为大写 → 壹万柒仟贰佰元整 · 13700.56金额大写 → 壹万叁仟柒佰元伍角陆分"],
+  ["chinese", "13700转中文数字 → 一万三千七百"],
+  ["units", "1.27米转毫米 → 1270毫米"],
+  ["format", "13700加千分位 → 13,700 · 13700保留两位小数 → 13700.00"],
+  ["date", "2012年12月1日转为英文 → December 1, 2012 · 转为英文缩写 → Dec 1, 2012 · 转数字日期 → 2012-12-01"],
+] as const;
+
 interface SnippetMatchResult {
   matched: boolean;
   snippetId: string | null;
   trigger: string | null;
-  matchKind: "exact" | "homophone" | "shortcutCode" | null;
+  matchKind: "exact" | "homophone" | "shortcutCode" | "dynamic" | null;
   output: string;
 }
 
@@ -65,6 +75,7 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
   };
 
   const matchKindLabel = (kind: SnippetMatchResult["matchKind"]): string => {
+    if (kind === "dynamic") return t("dictation.snippets.dynamic.title");
     if (kind === "exact") return t("dictation.snippets.matchExact");
     if (kind === "homophone") return t("dictation.snippets.matchHomophone");
     if (kind === "shortcutCode") return t("dictation.snippets.matchShortcutCode");
@@ -119,6 +130,8 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
         input: trimmed,
         snippets,
         homophoneEnabled: prefs.snippetsHomophoneMatch,
+        dynamicCommandsDisabled: prefs.dynamicCommandsDisabled,
+        itnModel: prefs.localItnEnabled ? prefs.asrModel : null,
       })
         .then((res) => {
           if (seq !== testSeqRef.current) return;
@@ -134,7 +147,7 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
     return () => {
       if (testTimer.current) clearTimeout(testTimer.current);
     };
-  }, [testInput, snippets, prefs.snippetsHomophoneMatch, t]);
+  }, [testInput, snippets, prefs.snippetsHomophoneMatch, prefs.dynamicCommandsDisabled, prefs.localItnEnabled, prefs.asrModel, t]);
 
   const commitSnippets = (updater: (current: QuickSnippet[]) => QuickSnippet[]) => {
     setSaveError("");
@@ -244,6 +257,28 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
           {saveError}
         </p>
       )}
+
+      <Group title={t("dictation.snippets.dynamic.title")} description={t("dictation.snippets.dynamic.hint")}>
+        {dynamicCommands.map(([key, example]) => {
+          const label = t(`dictation.snippets.dynamic.${key}`);
+          return (
+            <Row key={key} label={label} hint={example}>
+              <Switch
+                label={label}
+                checked={!prefs.dynamicCommandsDisabled.includes(key)}
+                onChange={(enabled) => {
+                  setSaveError("");
+                  void patch(({ dynamicCommandsDisabled: disabled }) => ({
+                    dynamicCommandsDisabled: enabled
+                      ? disabled.filter((item) => item !== key)
+                      : [...disabled, key],
+                  })).catch((error) => setSaveError(t("dictation.common.saveFailed", { error: String(error) })));
+                }}
+              />
+            </Row>
+          );
+        })}
+      </Group>
 
       <Group>
         <Row
@@ -364,46 +399,44 @@ export function QuickSnippetsPanel({ embedded = false }: { embedded?: boolean } 
         )}
       </Group>
 
-      {snippets.length > 0 && (
-        <Group title={t("dictation.snippets.testTitle")}>
-          <div className="flex flex-col gap-2 px-1 py-1">
-            <Input
-              size="sm"
-              placeholder={t("dictation.snippets.testPlaceholder")}
-              value={testInput}
-              onChange={(e) => setTestInput(e.target.value)}
-              aria-label={t("dictation.snippets.testAria")}
-            />
-            {testError && <p role="alert" className="text-xs text-[var(--color-err)]">{testError}</p>}
-            {testResult && (
-              <div
-                className={cn(
-                  "text-xs",
-                  embedded
-                    ? "border-t border-[var(--color-line)] pt-2"
-                    : "rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2",
-                )}
-              >
-                <div className="flex items-center gap-2 text-[var(--color-fg-subtle)]">
-                  <span className={testResult.matched ? "font-medium text-[var(--color-ok)]" : ""}>
-                    {testResult.matched
-                      ? t("dictation.snippets.testMatched", {
-                          kind: matchKindLabel(testResult.matchKind),
-                          trigger: testResult.trigger || testInput.trim(),
-                        })
-                      : t("dictation.snippets.testUnmatched")}
-                  </span>
-                </div>
-                {testResult.matched && (
-                  <pre className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap break-words font-sans text-[13px] leading-relaxed text-[var(--color-fg)] select-text">
-                    {testResult.output}
-                  </pre>
-                )}
+      <Group title={t("dictation.snippets.testTitle")}>
+        <div className="flex flex-col gap-2 px-1 py-1">
+          <Input
+            size="sm"
+            placeholder={t("dictation.snippets.testPlaceholder")}
+            value={testInput}
+            onChange={(e) => setTestInput(e.target.value)}
+            aria-label={t("dictation.snippets.testAria")}
+          />
+          {testError && <p role="alert" className="text-xs text-[var(--color-err)]">{testError}</p>}
+          {testResult && (
+            <div
+              className={cn(
+                "text-xs",
+                embedded
+                  ? "border-t border-[var(--color-line)] pt-2"
+                  : "rounded-[var(--radius-sm)] border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2",
+              )}
+            >
+              <div className="flex items-center gap-2 text-[var(--color-fg-subtle)]">
+                <span className={testResult.matched ? "font-medium text-[var(--color-ok)]" : ""}>
+                  {testResult.matched
+                    ? t("dictation.snippets.testMatched", {
+                        kind: matchKindLabel(testResult.matchKind),
+                        trigger: testResult.trigger || testInput.trim(),
+                      })
+                    : t("dictation.snippets.testUnmatched")}
+                </span>
               </div>
-            )}
-          </div>
-        </Group>
-      )}
+              {testResult.matched && (
+                <pre className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap break-words font-sans text-[13px] leading-relaxed text-[var(--color-fg)] select-text">
+                  {testResult.output}
+                </pre>
+              )}
+            </div>
+          )}
+        </div>
+      </Group>
 
       <Modal
         open={editorOpen}

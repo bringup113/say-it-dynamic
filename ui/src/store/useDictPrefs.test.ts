@@ -121,6 +121,17 @@ describe("内置模板升级", () => {
       .toBe(customized.prompt);
   });
 
+  it("重载已停用的动态指令，旧配置沿用快捷短语总开关", async () => {
+    const { hydrateDictPrefs } = await import("./useDictPrefs");
+    hydrateDictPrefs({ dynamicCommandsDisabled: ["money", "format"] });
+    expect(useDictPrefs.getState().prefs.dynamicCommandsDisabled).toEqual(["money", "format"]);
+    expect(hydrateDictPrefs({ ...useDictPrefs.getState().prefs, dynamicCommandsDisabled: ["format", null] })).toBe(true);
+    expect(useDictPrefs.getState().prefs.dynamicCommandsDisabled).toEqual(["format"]);
+    hydrateDictPrefs({ snippetsEnabled: false });
+    expect(useDictPrefs.getState().prefs.snippetsEnabled).toBe(false);
+    expect(useDictPrefs.getState().prefs.dynamicCommandsDisabled).toEqual([]);
+  });
+
   it("内置本地规则升级后要求回写到后端", async () => {
     const { hydrateDictPrefs } = await import("./useDictPrefs");
     hydrateDictPrefs({ localRules: [] });

@@ -79,6 +79,8 @@ ebur128 = "0.1"
 symphonia = { version = "0.6.0", features = ["mp3", "aac", "isomp4"] }
 audiopus = "0.2.0"
 fancy-regex = "0.14"
+num = "0.4"
+time = "0.3"
 # 读取系统代理，与 reqwest 建客户端时用的是同一套逻辑。
 hyper-util = { version = "0.1", default-features = false, features = ["client-proxy-system"] }
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }

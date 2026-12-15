@@ -1,3 +1,19 @@
+## 说吧！动态快捷指令版
+
+这是 [bringup113](https://github.com/bringup113) 维护的非官方分支，基于 [henjicc 和贡献者开发的「说吧！」](https://github.com/henjicc/say-it) 的[源代码](https://github.com/henjicc/say-it/tree/a3cc9c9c01bd0a0ce756232967d3be93e2a03e59)。感谢原作者及所有贡献者。本分支保留原项目的版权声明和提交历史，按 [GNU GPL v3](LICENSE) 发布。
+
+2026 年 12 月 15 日，本分支在「快捷短语」中加入七类动态指令，支持四则运算、百分比与折扣、金额大写、中文数字、单位换算、数字格式和日期转换。固定短语优先。整句命中动态指令后，程序在本地计算并直接输出，跳过 AI 润色。
+
+| 说出整句 | 输出 |
+| --- | --- |
+| 把17200转换为大写 | 壹万柒仟贰佰元整 |
+| 1.27米转毫米 | 1270毫米 |
+| 2012年12月1日转为英文缩写 | Dec 1, 2012 |
+
+下方为原项目说明。官网和下载链接指向原版，获取本分支源码请使用 [say-it-dynamic](https://github.com/bringup113/say-it-dynamic)。
+
+---
+
 <div align="center">
   <img src="docs/images/icon.png" width="96" height="96" alt="说吧！ Logo">
 

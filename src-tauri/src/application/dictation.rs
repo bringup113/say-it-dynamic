@@ -333,6 +333,7 @@ struct DictationPrefs {
     snippets_enabled: bool,
     #[serde(default = "default_true_bool")]
     snippets_homophone_match: bool,
+    dynamic_commands_disabled: Vec<String>,
     #[serde(default)]
     snippets: Vec<crate::application::snippets::QuickSnippet>,
     smart_processing_enabled: bool,
@@ -383,6 +384,7 @@ impl Default for DictationPrefs {
             local_rules: vec![],
             snippets_enabled: true,
             snippets_homophone_match: true,
+            dynamic_commands_disabled: vec![],
             snippets: vec![],
             smart_processing_enabled: false,
             smart_llm_provider_id: "default".into(),
@@ -3021,31 +3023,18 @@ async fn finalize(app: AppHandle, epoch: u64) {
     let ready_intent_context = intent_receiver
         .as_ref()
         .and_then(|receiver| receiver.borrow().clone());
-    // 快捷短语（定型文）纯内存整句预匹配（同时兼容 ITN 前原文与 ITN 后数字形式）：
-    // 提前到 smart_processing 判定、历史写入与胶囊切态之前，命中时避免误切 smartProcessing 态与残留 smart_skip。
-    let matched_snippet = if assistant_request.is_none() {
-        let direct = crate::application::snippets::match_voice_snippet_template(
+    // 匹配发生在润色门槛和历史记录之前，命中后沿用快捷短语的原样上屏流程。
+    let normalized = (prefs.local_itn_enabled
+        && crate::commands::asr::is_local_asr_model(&state, &prefs.asr_model))
+        .then(|| crate::providers::local_asr::apply_chinese_itn(&text));
+    let matched_snippet = if assistant_request.is_none() && prefs.snippets_enabled {
+        crate::application::snippets::match_voice_snippet_template(
             &text,
+            normalized.as_deref(),
             &prefs.snippets,
-            prefs.snippets_enabled,
             prefs.snippets_homophone_match,
-        );
-        direct.or_else(|| {
-            if prefs.local_itn_enabled
-                && crate::commands::asr::is_local_asr_model(&state, &prefs.asr_model)
-            {
-                let itn_text = crate::providers::local_asr::apply_chinese_itn(&text);
-                if itn_text != text {
-                    return crate::application::snippets::match_voice_snippet_template(
-                        &itn_text,
-                        &prefs.snippets,
-                        prefs.snippets_enabled,
-                        prefs.snippets_homophone_match,
-                    );
-                }
-            }
-            None
-        })
+            &prefs.dynamic_commands_disabled,
+        )
     } else {
         None
     };
@@ -3216,20 +3205,16 @@ async fn finalize(app: AppHandle, epoch: u64) {
     crate::application::dev_trace::mark("trace.historySaved", serde_json::json!({}));
     // 历史里保留识别原文，标点只加在交给后续处理和输出的文本上；
     // 是否做智能处理已在上面按原文字数判断。这次真会做智能处理时由大模型整理标点，不再先补。
-    let text = if prefs.local_itn_enabled
-        && crate::commands::asr::is_local_asr_model(&state, &prefs.asr_model)
-    {
-        crate::providers::local_asr::apply_chinese_itn(&text)
-    } else {
-        text
-    };
+    let text = normalized.unwrap_or(text);
     let asr_text = text.clone();
     let mut smart_run = None;
     let mut smart_skipped = false;
     let mut intent_dispatched = false;
     let mut assistant_processed = None;
     let (processed, raw_text, active_app_context, smart_applied, learned_rule_ids) =
-        if let Some((template_content, _trigger, kind)) = matched_snippet {
+        if let Some(hit) = matched_snippet {
+            let template_content = hit.content;
+            let kind = hit.kind;
             drop(active_app_context);
             let Some(expanded) = processing::until_cancelled(
                 &processing_cancellation,
