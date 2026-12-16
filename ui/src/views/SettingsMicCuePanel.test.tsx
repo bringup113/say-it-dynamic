@@ -1,8 +1,12 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useDictPrefs } from "@/store/useDictPrefs";
+import { type DictPrefs, useDictPrefs } from "@/store/useDictPrefs";
 import { useUiStore } from "@/store/useUiStore";
 
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/platform")>(),
+  isMacOS: true,
+}));
 vi.mock("@/features/audio/MicControls", () => ({
   MicInputLevelRow: () => <div>实时音量</div>,
 }));
@@ -30,8 +34,10 @@ vi.mock("@/views/McpIntegrationSection", () => ({
 import { SettingsMicCuePanel } from "@/views/SettingsMicCuePanel";
 import { SimpleSettings } from "@/views/simple/SimpleSettings";
 
-describe("SettingsMicCuePanel & SimpleSettings mic keep-alive", () => {
-  const patchMock = vi.fn(async () => {});
+describe("SettingsMicCuePanel & SimpleSettings microphone controls", () => {
+  const patchMock = vi.fn(async (patch: Partial<DictPrefs>) => {
+    useDictPrefs.setState(({ prefs }) => ({ prefs: { ...prefs, ...patch } }));
+  });
 
   beforeEach(() => {
     patchMock.mockClear();
@@ -39,6 +45,7 @@ describe("SettingsMicCuePanel & SimpleSettings mic keep-alive", () => {
       ...state,
       prefs: {
         ...state.prefs,
+        dictationMedia: "mute",
         cueEnabled: false,
         micAlwaysOn: false,
         keepAliveMs: 600000,
@@ -59,6 +66,18 @@ describe("SettingsMicCuePanel & SimpleSettings mic keep-alive", () => {
     fireEvent.click(select);
     fireEvent.click(screen.getByRole("option", { name: "用完即关" }));
     expect(patchMock).toHaveBeenCalledWith({ micAlwaysOn: false, keepAliveMs: 0 });
+  });
+
+  it("简单和专业模式共用语音输入的媒体设置", () => {
+    const simple = render(<SimpleSettings />);
+    const label = "语音输入时的媒体处理";
+    fireEvent.click(screen.getByRole("combobox", { name: label }));
+    fireEvent.click(screen.getByRole("option", { name: "降至原音量的 10%" }));
+    expect(patchMock).toHaveBeenCalledWith({ dictationMedia: "duck" });
+    simple.unmount();
+
+    render(<SettingsMicCuePanel />);
+    expect(screen.getByRole("combobox", { name: label })).toHaveTextContent("降至原音量的 10%");
   });
 
   it("hides the microphone group inside cue modal when showMicControls is false", () => {

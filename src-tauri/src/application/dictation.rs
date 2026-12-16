@@ -1469,10 +1469,10 @@ async fn start_session(
     let lease = state.audio_session.acquire(AudioOwner::Dictation)?;
     state.audio_session.attach(&lease, "dictation")?;
     #[cfg(target_os = "macos")]
-    let media_mode = if assistant_request.is_none() && !cfg!(feature = "performance-acceptance") {
-        prefs.dictation_media
-    } else {
+    let media_mode = if cfg!(feature = "performance-acceptance") {
         crate::desktop::dictation_media::Mode::Off
+    } else {
+        prefs.dictation_media
     };
     #[cfg(target_os = "macos")]
     let track_start = media_mode != crate::desktop::dictation_media::Mode::Off
