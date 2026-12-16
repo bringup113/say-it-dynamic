@@ -1469,11 +1469,23 @@ async fn start_session(
     let lease = state.audio_session.acquire(AudioOwner::Dictation)?;
     state.audio_session.attach(&lease, "dictation")?;
     #[cfg(target_os = "macos")]
-    let media = if assistant_request.is_none() && !cfg!(feature = "performance-acceptance") {
-        crate::desktop::dictation_media::begin(prefs.dictation_media)
+    let media_mode = if assistant_request.is_none() && !cfg!(feature = "performance-acceptance") {
+        prefs.dictation_media
     } else {
-        None
+        crate::desktop::dictation_media::Mode::Off
     };
+    #[cfg(target_os = "macos")]
+    let track_start = media_mode != crate::desktop::dictation_media::Mode::Off
+        && prefs.cue_enabled
+        && prefs.cue_start != "none";
+    #[cfg(target_os = "macos")]
+    let media = if track_start {
+        None
+    } else {
+        crate::desktop::dictation_media::begin(media_mode, None)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let track_start = false;
     let mic = match start_backend_mic_inner(prefs.mic_device(), &state, &lease) {
         Ok(mic) => mic,
         Err(error) => {
@@ -1632,7 +1644,22 @@ async fn start_session(
         start_requested_at.elapsed().as_millis() as u64,
     );
     crate::application::dev_trace::mark("trace.recordingReady", serde_json::json!({}));
-    if trigger.is_floating_orb() {
+    if track_start {
+        #[cfg(target_os = "macos")]
+        {
+            let cue = crate::desktop::play_start_cue(&app, &prefs.cue_start);
+            let mut session = state
+                .dictation_runtime
+                .session
+                .lock()
+                .map_err(|_| "听写状态锁失败")?;
+            if session.is_current(epoch)
+                && matches!(session.phase, DictationPhase::Recording | DictationPhase::WaitingForVoice)
+            {
+                session.media = crate::desktop::dictation_media::begin(media_mode, cue);
+            }
+        }
+    } else if trigger.is_floating_orb() {
         play_floating_orb_cue(&app, "start", &prefs);
     } else {
         play_cue_async(app.clone(), "start", &prefs);
@@ -2260,6 +2287,9 @@ async fn stop(app: AppHandle) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
             media = s.media.take();
+            if let Some(guard) = &media {
+                guard.cancel_pending();
+            }
         }
         let mid_speech = s
             .last_voice_at
@@ -2315,7 +2345,9 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     }
     // 排空尾音后即可恢复播放，识别、润色和麦克风保活都不占用媒体控制。
     #[cfg(target_os = "macos")]
-    drop(media);
+    if let Some(guard) = media {
+        guard.restore().await;
+    }
     let recording = if mode == Some(DictationMode::File) {
         let result = drain_file_recording(raw_done).await;
         match result {

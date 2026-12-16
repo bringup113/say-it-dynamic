@@ -35,6 +35,16 @@ const BUILTIN_CUES: &[(&str, &[u8])] = builtin![
 /// 已交给常驻输出流播放返回 true；返回 false 时调用方应改由 WebView 播放。
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn play_native_cue(app: &tauri::AppHandle, kind: &str, which: &str) -> bool {
+    play_cue(app, kind, which, None).is_some()
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn play_cue(
+    app: &tauri::AppHandle,
+    kind: &str,
+    which: &str,
+    completion: Option<tokio::sync::oneshot::Sender<std::time::Instant>>,
+) -> Option<Duration> {
     let sound = if let Some((_, wav)) = BUILTIN_CUES.iter().find(|(id, _)| *id == kind) {
         pcm16_wav_to_mono(wav)
     } else if kind == "custom" {
@@ -44,10 +54,37 @@ pub(crate) fn play_native_cue(app: &tauri::AppHandle, kind: &str, which: &str) -
     } else {
         None
     };
-    match sound {
-        Some((samples, rate)) => output::play(samples, rate),
-        None => false,
-    }
+    // 自定义压缩音频也要走同一条完成通知，不能依赖主窗口是否还在。
+    #[cfg(target_os = "macos")]
+    let sound = sound.or_else(|| {
+        if kind != "custom" || completion.is_none() {
+            return None;
+        }
+        let path = custom_cue_path(app, which)?;
+        match crate::audio_prep::decode_to_mono_16k(path.to_str()?) {
+            Ok(samples) => Some((samples, crate::audio_prep::TARGET_SAMPLE_RATE)),
+            Err(error) => {
+                dlog!("[cue] 自定义开始音解码失败：{error}");
+                None
+            }
+        }
+    });
+    let (samples, rate) = sound?;
+    let duration = Duration::from_secs_f64(samples.len() as f64 / rate as f64);
+    output::play(samples, rate, completion).then_some(duration)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) struct StartCue {
+    pub(crate) done: tokio::sync::oneshot::Receiver<std::time::Instant>,
+    pub(crate) duration: Duration,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn play_start_cue(app: &tauri::AppHandle, kind: &str) -> Option<StartCue> {
+    let (tx, done) = tokio::sync::oneshot::channel();
+    let duration = play_cue(app, kind, "start", Some(tx))?;
+    Some(StartCue { done, duration })
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -150,13 +187,45 @@ mod output {
     /// 提示音播完后至少再留这么久才关闭，覆盖设备缓冲区里尚未放完的尾音。
     const MIN_TAIL: Duration = Duration::from_secs(2);
 
+    type Completion = tokio::sync::oneshot::Sender<Instant>;
+
     /// 正在播放的提示音：设备采样率下的单声道样本与已读位置。几声重叠时相加，不硬切前一声。
-    type Playing = Arc<Mutex<Vec<(Vec<f32>, usize)>>>;
+    type Playing = Arc<Mutex<Vec<Sound>>>;
+
+    struct Sound {
+        samples: Vec<f32>,
+        pos: usize,
+        completion: Option<Completion>,
+    }
+
+    impl Sound {
+        fn next(&mut self, end_time: impl FnOnce() -> Instant) -> f32 {
+            let Some(&value) = self.samples.get(self.pos) else { return 0.0 };
+            self.pos += 1;
+            if self.pos == self.samples.len() {
+                if let Some(done) = self.completion.take() {
+                    let _ = done.send(end_time());
+                }
+            }
+            value
+        }
+    }
+
+    #[test]
+    fn only_last_frame_reports_output_deadline() {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut sound = Sound { samples: vec![0.1, 0.2], pos: 0, completion: Some(tx) };
+        let at = Instant::now() + Duration::from_millis(100);
+        assert_eq!(sound.next(|| at), 0.1);
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+        assert_eq!(sound.next(|| at), 0.2);
+        assert_eq!(rx.try_recv().unwrap(), at);
+    }
 
     enum Command {
         Configure(bool, CueHold),
         Warm,
-        Play(Vec<f32>, u32),
+        Play(Vec<f32>, u32, Option<Completion>),
     }
 
     struct Output {
@@ -201,8 +270,8 @@ mod output {
         send(Command::Warm);
     }
 
-    pub(super) fn play(samples: Vec<f32>, rate: u32) -> bool {
-        send(Command::Play(samples, rate))
+    pub(super) fn play(samples: Vec<f32>, rate: u32, completion: Option<Completion>) -> bool {
+        send(Command::Play(samples, rate, completion))
     }
 
     fn run(rx: Receiver<Command>) {
@@ -246,7 +315,7 @@ mod output {
                         close_at = deadline(hold, Duration::ZERO);
                     }
                 }
-                Command::Play(samples, rate) => {
+                Command::Play(samples, rate, completion) => {
                     // 查默认输出设备每次要三四十毫秒，提示音会比胶囊晚；输出流完好时直接播放，
                     // 换设备的检查留给听写开始时的 Warm。
                     if !output.as_ref().is_some_and(|out| !out.failed.load(Ordering::Relaxed)) {
@@ -256,8 +325,10 @@ mod output {
                     let samples = with_fades(resample(&samples, rate, out.rate), out.rate);
                     let length = Duration::from_secs_f64(samples.len() as f64 / out.rate as f64);
                     if let Ok(mut playing) = out.playing.lock() {
-                        playing.retain(|(s, pos)| *pos < s.len());
-                        playing.push((samples, 0));
+                        playing.retain(|s| s.pos < s.samples.len());
+                        if !samples.is_empty() && !out.failed.load(Ordering::Relaxed) {
+                            playing.push(Sound { samples, pos: 0, completion });
+                        }
                     }
                     close_at = deadline(hold, length);
                 }
@@ -316,21 +387,29 @@ mod output {
         playing: &Playing,
         failed: &Arc<AtomicBool>,
     ) -> Result<cpal::Stream, String> {
+        let on_error = playing.clone();
         let playing = playing.clone();
         let failed = failed.clone();
+        let rate = config.sample_rate.0;
+        #[cfg(target_os = "macos")]
+        let latency = super::super::dictation_media::output_latency(rate);
+        #[cfg(not(target_os = "macos"))]
+        let latency = Duration::ZERO;
         device
             .build_output_stream(
                 config,
-                move |data: &mut [T], _| {
+                move |data: &mut [T], info| {
                     // 音频回调里不能等锁：拿不到就输出这一块静音。
                     let mut guard = playing.try_lock().ok();
-                    for frame in data.chunks_mut(channels) {
+                    for (index, frame) in data.chunks_mut(channels).enumerate() {
                         let mut value = 0.0;
-                        for (samples, pos) in guard.iter_mut().flat_map(|g| g.iter_mut()) {
-                            if *pos < samples.len() {
-                                value += samples[*pos];
-                                *pos += 1;
-                            }
+                        for sound in guard.iter_mut().flat_map(|g| g.iter_mut()) {
+                            value += sound.next(|| {
+                                let ts = info.timestamp();
+                                let buffer = ts.playback.duration_since(&ts.callback).unwrap_or_default();
+                                let tail = Duration::from_secs_f64((index + 1) as f64 / rate as f64);
+                                Instant::now() + buffer + tail + latency
+                            });
                         }
                         frame.fill(T::from_sample(value.clamp(-1.0, 1.0)));
                     }
@@ -338,6 +417,11 @@ mod output {
                 move |error| {
                     dlog!("[cue] 提示音输出流出错：{error}");
                     failed.store(true, Ordering::Relaxed);
+                    if let Ok(mut sounds) = on_error.try_lock() {
+                        for sound in sounds.iter_mut() {
+                            sound.completion.take();
+                        }
+                    }
                 },
                 None,
             )

@@ -1,9 +1,11 @@
 //! 每段听写独占一个管道。正常收尾或主进程退出都会关闭写端，让子进程恢复输出。
+use super::cue_player::StartCue;
 use coreaudio_sys::*;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::Mutex;
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -16,38 +18,75 @@ pub(crate) enum Mode {
 }
 
 pub(crate) struct PlaybackGuard {
-    _end: mpsc::Sender<()>,
+    end: mpsc::UnboundedSender<()>,
+    worker: tauri::async_runtime::JoinHandle<()>,
 }
 
-const HELPER: &str = "--sayit-dictation-output";
-
-pub(crate) fn begin(mode: Mode) -> Option<PlaybackGuard> {
-    if mode == Mode::Off {
-        return None;
+impl PlaybackGuard {
+    pub(crate) fn cancel_pending(&self) {
+        // 已经静音时保持至录音尾帧排空，尚未静音时立即取消。
+        let _ = self.end.send(());
     }
-    let (sender, end) = mpsc::channel();
-    let worker = std::thread::Builder::new()
-        .name("dictation-media".into())
-        .spawn(move || {
-            // 必须等上一次恢复完再读设备原值。
-            static CONTROL: Mutex<()> = Mutex::new(());
-            let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
-            if end.try_recv() == Err(mpsc::TryRecvError::Empty) {
-                if let Err(e) = control_session(mode, end) {
-                    eprintln!("[dictation-media] 控制失败：{e}");
-                }
-            }
-        });
-    match worker {
-        Ok(_) => Some(PlaybackGuard { _end: sender }),
-        Err(e) => {
-            eprintln!("[dictation-media] 启动失败：{e}");
-            None
+
+    pub(crate) async fn restore(self) {
+        drop(self.end);
+        match tokio::time::timeout(Duration::from_secs(2), self.worker).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("[dictation-media] 恢复任务失败：{error}"),
+            Err(_) => eprintln!("[dictation-media] 等待音量恢复超时"),
         }
     }
 }
 
-fn control_session(mode: Mode, end: mpsc::Receiver<()>) -> std::io::Result<()> {
+const HELPER: &str = "--sayit-dictation-output";
+
+async fn wait_for_cue(cue: StartCue, end: &mut mpsc::UnboundedReceiver<()>) -> bool {
+    tokio::select! {
+        biased;
+        _ = end.recv() => false,
+        _ = async {
+            // 设备失联时输出回调可能停止；正常播放只由最后一帧的实际输出时间决定。
+            match tokio::time::timeout(cue.duration + Duration::from_secs(1), cue.done).await {
+                Ok(Ok(at)) => tokio::time::sleep_until(at.into()).await,
+                Ok(Err(_)) => eprintln!("[dictation-media] 开始音未能播放"),
+                Err(_) => eprintln!("[dictation-media] 开始音输出超时"),
+            }
+        } => true,
+    }
+}
+
+pub(crate) fn begin(mode: Mode, cue: Option<StartCue>) -> Option<PlaybackGuard> {
+    if mode == Mode::Off {
+        return None;
+    }
+    let (sender, mut end) = mpsc::unbounded_channel();
+    let worker = tauri::async_runtime::spawn(async move {
+        if let Some(cue) = cue {
+            if !wait_for_cue(cue, &mut end).await {
+                return;
+            }
+        }
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            static CONTROL: Mutex<()> = Mutex::new(());
+            let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+            if end.try_recv() == Err(mpsc::error::TryRecvError::Empty) {
+                if let Err(e) = control_session(mode, end) {
+                    eprintln!("[dictation-media] 控制失败：{e}");
+                }
+            }
+        })
+        .await;
+        if let Err(error) = result {
+            eprintln!("[dictation-media] 控制任务失败：{error}");
+        }
+    });
+    Some(PlaybackGuard {
+        end: sender,
+        worker,
+    })
+}
+
+fn control_session(mode: Mode, mut end: mpsc::UnboundedReceiver<()>) -> std::io::Result<()> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg(HELPER)
         .stdin(Stdio::piped())
@@ -64,10 +103,10 @@ fn control_session(mode: Mode, end: mpsc::Receiver<()>) -> std::io::Result<()> {
             .read(&mut ready)?
             == 1
             && ready == *b"?"
-            && end.try_recv() == Err(mpsc::TryRecvError::Empty)
+            && end.try_recv() == Err(mpsc::error::TryRecvError::Empty)
         {
             pipe.write_all(if mode == Mode::Duck { b"D" } else { b"M" })?;
-            let _ = end.recv();
+            while end.blocking_recv().is_some() {}
         }
         Ok(())
     })();
@@ -166,14 +205,34 @@ fn wait_for_change(
     read_value()
 }
 
-fn control_output(mode: Mode, input: impl Read) -> Result<(), i32> {
-    let device = read(
+// CPAL 的 macOS 时间戳只估算一个回调缓冲区，另计设备报告的输出延迟和安全偏移。
+pub(super) fn output_latency(rate: u32) -> Duration {
+    let Ok(device) = default_output() else {
+        return Duration::ZERO;
+    };
+    let frames = [
+        kAudioDevicePropertyLatency,
+        kAudioDevicePropertySafetyOffset,
+    ]
+    .into_iter()
+    .filter_map(|selector| read(device, &address(selector, kAudioObjectPropertyScopeOutput)).ok())
+    .map(u64::from)
+    .sum::<u64>();
+    Duration::from_secs_f64(frames as f64 / rate as f64)
+}
+
+fn default_output() -> Result<u32, i32> {
+    read(
         kAudioObjectSystemObject,
         &address(
             kAudioHardwarePropertyDefaultOutputDevice,
             kAudioObjectPropertyScopeGlobal,
         ),
-    )?;
+    )
+}
+
+fn control_output(mode: Mode, input: impl Read) -> Result<(), i32> {
+    let device = default_output()?;
     let output = |selector| address(selector, kAudioObjectPropertyScopeOutput);
     control_device(
         mode,
@@ -276,6 +335,38 @@ fn should_restore(current: u32, applied: u32, before: u32, target: u32) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cue_waits_for_output_and_can_be_cancelled() {
+        let (stop, mut end) = mpsc::unbounded_channel();
+        let (tx, done) = tokio::sync::oneshot::channel();
+        let duration = Duration::from_millis(20);
+        let at = std::time::Instant::now() + duration;
+        tx.send(at).unwrap();
+        assert!(wait_for_cue(StartCue { done, duration }, &mut end).await);
+        assert!(std::time::Instant::now() >= at);
+
+        let (tx, done) = tokio::sync::oneshot::channel();
+        tx.send(std::time::Instant::now()).unwrap();
+        stop.send(()).unwrap();
+        assert!(!wait_for_cue(StartCue { done, duration }, &mut end).await);
+    }
+
+    #[tokio::test]
+    async fn failed_cue_releases_media_control() {
+        let (_stop, mut end) = mpsc::unbounded_channel();
+        let (tx, done) = tokio::sync::oneshot::channel();
+        drop(tx);
+        let cue = StartCue {
+            done,
+            duration: Duration::from_secs(5),
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), wait_for_cue(cue, &mut end))
+                .await
+                .unwrap()
+        );
+    }
 
     #[test]
     fn ignored_mute_falls_back_to_zero_then_restores() {
