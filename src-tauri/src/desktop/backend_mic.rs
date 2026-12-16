@@ -331,7 +331,7 @@ pub(crate) async fn start_backend_mic(
     .map_err(|e| format!("麦克风启动任务异常：{e}"))?
 }
 
-fn prepare_backend_mic_input(
+pub(crate) fn prepare_backend_mic_input(
     requested: &Option<String>,
 ) -> Result<Option<(cpal::Device, cpal::SupportedStreamConfig, bool)>, String> {
     #[cfg(feature = "performance-acceptance")]

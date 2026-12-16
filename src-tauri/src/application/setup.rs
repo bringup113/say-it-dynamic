@@ -40,7 +40,7 @@ fn check(
     }
 }
 
-fn microphone_check() -> SetupCheckResult {
+fn microphone_check(_state: &RuntimeState) -> SetupCheckResult {
     use crate::i18n::{current, tr3, Locale};
     let title = tr3("麦克风", "麥克風", "Microphone");
     match crate::desktop::list_audio_devices() {
@@ -56,18 +56,29 @@ fn microphone_check() -> SetupCheckResult {
                 use crate::macos_native::MicrophoneAuthorization;
                 // 没有授权时设备照样列得出来，录到的却全是静音。
                 return match crate::macos_native::microphone_authorization() {
-                    MicrophoneAuthorization::Allowed => check("microphone", "ready", title, ready, None),
-                    // 用户此时无事可做，第一次用麦克风时系统会询问，不算待处理。
+                    MicrophoneAuthorization::Allowed => {
+                        let input = super::dictation::preferred_mic_device(_state)
+                            .and_then(|name| crate::desktop::prepare_backend_mic_input(&name));
+                        match input {
+                            Err(error) => check("microphone", "blocked", title, error, Some("audio")),
+                            Ok(Some((_, _, true))) => check(
+                                "microphone", "warning", title,
+                                tr3("所选麦克风不可用，听写将使用默认设备", "所選麥克風無法使用，聽寫將使用預設裝置", "Selected microphone unavailable. Dictation will use the default input."),
+                                Some("audio"),
+                            ),
+                            Ok(_) => check("microphone", "ready", title, ready, None),
+                        }
+                    }
                     MicrophoneAuthorization::Undetermined => check(
                         "microphone",
-                        "ready",
+                        "warning",
                         title,
                         match current() {
                             Locale::En => format!("{ready}; macOS will ask for permission on first use"),
                             Locale::ZhHant => format!("{ready}，首次使用時系統會詢問是否允許"),
                             Locale::ZhHans => format!("{ready}，第一次使用时系统会询问是否允许"),
                         },
-                        None,
+                        Some("privacy:microphone"),
                     ),
                     MicrophoneAuthorization::Denied => check(
                         "microphone",
@@ -125,30 +136,17 @@ fn permission_check(app: &AppHandle) -> SetupCheckResult {
     use crate::i18n::tr3;
     #[cfg(target_os = "macos")]
     {
-        let permissions = crate::macos_native::context_ocr_permissions(false);
-        let ready = permissions.accessibility;
-        // 启动时没有权限的话 Caps Lock / Fn 与鼠标手势监听没起来；用户授权后回到软件即补上，不必重启。
-        if ready {
-            if let Err(error) = crate::hotkey::refresh_keyboard_tap() {
-                eprintln!("[hotkey] 授权后启动键盘监听失败：{error}");
-            }
-            crate::desktop::mouse_gesture::refresh_after_permission_change(app);
+        let title = tr3("辅助功能权限", "輔助使用權限", "Accessibility");
+        let trusted = crate::macos_native::context_ocr_permissions(false).accessibility;
+        if !trusted || !crate::macos_native::post_event_allowed() {
+            return check("permissions", "blocked", title, repair_hint(),
+                Some(if trusted { "privacy:accessibility" } else { "permissions" }));
         }
-        let message = match permissions.accessibility {
-            true => tr3("文字输入权限已授予", "文字輸入權限已授與", "Accessibility permission granted").to_string(),
-            false => tr3(
-                "需要辅助功能权限，才能把识别文字输入其他软件",
-                "需要輔助使用權限，才能將辨識文字輸入到其他應用程式",
-                "Accessibility permission is required to type dictated text into other apps",
-            )
-            .to_string(),
-        };
+        crate::desktop::mouse_gesture::refresh_after_permission_change(app);
         return check(
-            "permissions",
-            if ready { "ready" } else { "blocked" },
-            tr3("文字输入权限", "文字輸入權限", "Text Input Permission"),
-            message,
-            (!ready).then_some("permissions"),
+            "permissions", "ready", title,
+            tr3("已允许向其他软件输入文字", "已允許向其他軟體輸入文字", "Text input into other apps is allowed."),
+            None,
         );
     }
     #[cfg(windows)]
@@ -179,12 +177,25 @@ fn permission_check(app: &AppHandle) -> SetupCheckResult {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn repair_hint() -> &'static str {
+    crate::i18n::tr3(
+        "请在系统设置中允许说吧!，然后完全退出并重新打开。若开关已打开仍无效，请移除旧条目并重新添加「应用程序」里的说吧!。",
+        "請在系統設定中允許說吧!，然後完全結束並重新開啟。若開關已開啟仍無效，請移除舊項目並重新加入「應用程式」裡的說吧!。",
+        "Allow SayIt in System Settings, then quit and reopen it. If already enabled but ineffective, remove the old entry and add SayIt from Applications.",
+    )
+}
+
 /// macOS 上用截图读取当前软件上下文，需要屏幕录制权限。
 #[cfg(target_os = "macos")]
 fn screen_recording_check(_state: &RuntimeState) -> Option<SetupCheckResult> {
     use crate::i18n::tr3;
     let title = tr3("屏幕录制权限", "螢幕錄製權限", "Screen Recording Permission");
-    Some(if crate::macos_native::context_ocr_permissions(false).screen_recording {
+    let granted = crate::macos_native::context_ocr_permissions(false).screen_recording;
+    Some(if granted && crate::macos_native::capture_rejected() {
+        let reason = tr3("系统显示已授权，但屏幕采集被拒绝。", "系統顯示已授權，但螢幕擷取遭拒。", "Screen capture was denied despite authorization. ");
+        check("screenRecording", "blocked", title, format!("{reason}{}", repair_hint()), Some("privacy:screen-recording"))
+    } else if granted {
         check(
             "screenRecording",
             "ready",
@@ -199,53 +210,59 @@ fn screen_recording_check(_state: &RuntimeState) -> Option<SetupCheckResult> {
     } else {
         check(
             "screenRecording",
-            "blocked",
+            "warning",
             title,
-            tr3(
-                "截图读取软件上下文需要屏幕录制权限，允许后要重启说吧!才生效",
-                "螢幕截圖讀取應用程式脈絡需要螢幕錄製權限，允許後需重新啟動說吧!才會生效",
-                "Screen recording permission is required for screen context; restart SayIt after granting",
-            ),
+            repair_hint(),
             Some("privacy:screen-recording"),
         )
     })
 }
 
-/// 已授予输入监控时始终返回就绪并补齐键盘监听；未授予时仅在绑定了 Caps Lock 时标为阻断。
 #[cfg(target_os = "macos")]
-fn input_monitoring_check() -> Option<SetupCheckResult> {
-    use crate::i18n::tr3;
-    let title = tr3("输入监控权限", "輸入監控權限", "Input Monitoring Permission");
-    if crate::macos_native::input_monitoring_granted() {
-        if let Err(error) = crate::hotkey::refresh_keyboard_tap() {
-            eprintln!("[hotkey] 输入监控授权后刷新键盘监听失败：{error}");
+fn needs_input_monitoring(settings: &crate::state::DictationSettings) -> bool {
+    settings.key_code == "CapsLock"
+        || settings.extra_shortcuts.iter().any(|s| s.key_code == "CapsLock")
+        || settings.profiles.iter().any(|p| p.enabled && p.key_code == "CapsLock")
+}
+
+#[cfg(target_os = "macos")]
+fn input_monitoring_check(state: &RuntimeState) -> Option<SetupCheckResult> {
+    let required = match state.dictation.lock() {
+        Ok(settings) => needs_input_monitoring(&settings),
+        Err(_) => return Some(check("inputMonitoring", "blocked", "Caps Lock", "读取快捷键设置失败", None)),
+    };
+    let granted = crate::macos_native::input_monitoring_granted();
+    let listening = if required && granted && crate::hotkey::has_caps_lock_binding() {
+        match crate::hotkey::refresh_keyboard_tap() {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("[hotkey] 检查 Caps Lock 监听失败：{error}");
+                false
+            }
         }
-        return Some(check(
-            "inputMonitoring",
-            "ready",
-            title,
-            tr3(
-                "Caps Lock 快捷键所需的权限已授予",
-                "Caps Lock 快捷鍵所需的權限已授與",
-                "Input monitoring permission for Caps Lock hotkey is granted",
-            ),
-            None,
-        ));
+    } else {
+        false
+    };
+    input_monitoring_result(required, granted, listening)
+}
+
+#[cfg(target_os = "macos")]
+fn input_monitoring_result(required: bool, granted: bool, listening: bool) -> Option<SetupCheckResult> {
+    use crate::i18n::tr3;
+    let title = tr3("输入监控权限", "輸入監控權限", "Input Monitoring");
+    if !granted {
+        return required.then(|| check("inputMonitoring", "blocked", title,
+            repair_hint(), Some("privacy:input-monitoring")));
     }
-    if !crate::hotkey::has_caps_lock_binding() {
-        return None;
+    if required && !listening {
+        return Some(check("inputMonitoring", "blocked", title, tr3(
+            "已授权，但 Caps Lock 监听未启动。请确认辅助功能权限并完全退出后重新打开。仍无效时，请移除旧授权条目并重新添加当前应用。",
+            "已授權，但 Caps Lock 監聽未啟動。請確認輔助使用權限並完全結束後重新開啟。仍無效時，請移除舊授權項目並重新加入目前的應用程式。",
+            "Access granted but Caps Lock is inactive. Check Accessibility, quit and reopen SayIt. If needed, remove the old entry and add the current app.",
+        ), Some("privacy:input-monitoring")));
     }
-    Some(check(
-        "inputMonitoring",
-        "blocked",
-        title,
-        tr3(
-            "没有输入监控权限时 Caps Lock 快捷键无法使用",
-            "沒有輸入監控權限時無法使用 Caps Lock 快捷鍵",
-            "Caps Lock hotkey requires Input Monitoring permission",
-        ),
-        Some("privacy:input-monitoring"),
-    ))
+    Some(check("inputMonitoring", "ready", title,
+        tr3("输入监控已授权", "輸入監控已授權", "Input Monitoring is authorized."), None))
 }
 
 fn provider_check(state: &RuntimeState) -> SetupCheckResult {
@@ -331,7 +348,17 @@ fn provider_check(state: &RuntimeState) -> SetupCheckResult {
 fn shortcut_check(state: &RuntimeState) -> SetupCheckResult {
     use crate::i18n::{current, tr3, Locale};
     let title = tr3("主快捷键", "主快捷鍵", "Primary Shortcut");
+    #[cfg(target_os = "macos")]
+    if let Err(error) = crate::hotkey::refresh_keyboard_tap() {
+        return check("shortcut", "blocked", title, error, Some("keys"));
+    }
     match state.dictation.lock() {
+        #[cfg(target_os = "macos")]
+        Ok(settings) if !settings.key_code.trim().is_empty() && !crate::hotkey::dictation_shortcuts_registered() => check(
+            "shortcut", "blocked", title,
+            tr3("快捷键未注册成功。请检查权限和快捷键冲突后重启说吧!", "快捷鍵未註冊成功。請檢查權限和快捷鍵衝突後重新啟動說吧!", "Shortcut registration failed. Check permissions and shortcut conflicts, then restart SayIt."),
+            Some("keys"),
+        ),
         Ok(settings) if !settings.key_code.trim().is_empty() => check(
             "shortcut",
             "ready",
@@ -365,7 +392,7 @@ fn shortcut_check(state: &RuntimeState) -> SetupCheckResult {
 }
 
 fn collect(app: &AppHandle, state: &RuntimeState) -> Vec<SetupCheckResult> {
-    let mut checks = vec![microphone_check()];
+    let mut checks = vec![microphone_check(state)];
     // Windows 基础听写没有需要用户处理的授权步骤，不在首次引导里展示一条
     // “已通过”的技术性权限检查。macOS 和尚未正式支持的平台仍保留检查。
     #[cfg(not(windows))]
@@ -373,7 +400,7 @@ fn collect(app: &AppHandle, state: &RuntimeState) -> Vec<SetupCheckResult> {
     #[cfg(windows)]
     let _ = app;
     #[cfg(target_os = "macos")]
-    checks.extend(screen_recording_check(state).into_iter().chain(input_monitoring_check()));
+    checks.extend(screen_recording_check(state).into_iter().chain(input_monitoring_check(state)));
     checks.push(provider_check(state));
     checks.push(shortcut_check(state));
     checks
@@ -441,13 +468,13 @@ pub(crate) fn run_setup_check(
     state: State<'_, RuntimeState>,
 ) -> Result<SetupCheckResult, String> {
     let result = match id.as_str() {
-        "microphone" => Ok(microphone_check()),
+        "microphone" => Ok(microphone_check(&state)),
         "permissions" => Ok(permission_check(&app)),
         #[cfg(target_os = "macos")]
         "screenRecording" => screen_recording_check(&state)
             .ok_or_else(|| "当前平台无需屏幕录制权限检查".to_string()),
         #[cfg(target_os = "macos")]
-        "inputMonitoring" => input_monitoring_check()
+        "inputMonitoring" => input_monitoring_check(&state)
             .ok_or_else(|| "当前平台无需输入监控权限检查".to_string()),
         "provider" => Ok(provider_check(&state)),
         "shortcut" => Ok(shortcut_check(&state)),
@@ -601,4 +628,25 @@ pub(crate) fn complete_onboarding(
         complete: next.onboarding_version >= ONBOARDING_VERSION,
         checks,
     })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_registration_does_not_hide_input_monitoring() {
+        let mut settings = crate::state::DictationSettings::default();
+        settings.key_code = "F9".into();
+        assert!(!needs_input_monitoring(&settings));
+        assert!(input_monitoring_result(false, false, false).is_none());
+        settings.extra_shortcuts.push(crate::state::ExtraDictationShortcut {
+            key_code: "CapsLock".into(),
+            ..Default::default()
+        });
+        let required = needs_input_monitoring(&settings);
+        assert_eq!(input_monitoring_result(required, false, false).unwrap().status, "blocked");
+        assert_eq!(input_monitoring_result(required, true, false).unwrap().status, "blocked");
+        assert_eq!(input_monitoring_result(required, true, true).unwrap().status, "ready");
+    }
 }

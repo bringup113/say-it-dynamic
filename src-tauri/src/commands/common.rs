@@ -46,6 +46,7 @@ pub(crate) fn open_privacy_settings(app: tauri::AppHandle, kind: String) -> Resu
     {
         let pane = match kind.as_str() {
             "microphone" => "Privacy_Microphone",
+            "accessibility" => "Privacy_Accessibility",
             "screen-recording" => {
                 crate::macos_native::request_screen_capture();
                 "Privacy_ScreenCapture"

@@ -7,6 +7,9 @@ import { applyExternalDictPrefs, type DictPrefs } from "@/store/useDictPrefs";
 import { applyExternalSubtitlePrefs, type SubtitlePrefs } from "@/store/useSubtitleStore";
 import { Button } from "@/components/ui/Button";
 import { CrossSlide, type SlideDirection } from "@/components/ui/CrossSlide";
+import { EnvironmentStatus } from "@/views/SettingsSetupPanel";
+import { Modal } from "@/components/ui/Modal";
+import { notify, notifyError } from "@/store/useToastStore";
 import { ToastHost } from "@/components/ui/Toast";
 import { cn } from "@/lib/cn";
 import { CMD, EVT, cmd, on, type ExecutionModeSwitchResponse } from "@/lib/tauri";
@@ -114,6 +117,7 @@ export default function App() {
   const [settingsReady, setSettingsReady] = useState(false);
   // 首次启动必须走完引导；从设置页重新运行的可以随时关闭。
   const [setup, setSetup] = useState<"closed" | "required" | "optional">("closed");
+  const [showEnvironment, setShowEnvironment] = useState(false);
   const [initError, setInitError] = useState("");
 
   const bridgeReady = useTauriBridge();
@@ -210,7 +214,23 @@ export default function App() {
     if (!settingsReady) return;
     void prefetchPageData();
     // 引导版本升级不能撤销用户已关闭的选择；后续只通过设置页手动打开。
-    void fetchQuery(setupStatusQuery).then((status) => { if (status.onboardingVersion === 0) setSetup("required"); }).catch(() => {});
+    void fetchQuery(setupStatusQuery).then((status) => {
+      if (status.onboardingVersion === 0) {
+        setSetup("required");
+        return;
+      }
+      if (!isMacOS) return;
+      const pending = status.checks.filter((item) =>
+        item.status !== "ready" && ["permissions", "inputMonitoring", "microphone", "screenRecording"].includes(item.id),
+      );
+      if (pending.length) {
+        const tone = pending.some((item) => item.status === "blocked") ? "err" : "info";
+        notify(t("settings.setup.statusPending") + " · " + pending.map((item) => item.title).join(" / "), tone, {
+          label: t("settings.setup.envStatus"),
+          onClick: () => setShowEnvironment(true),
+        });
+      }
+    }).catch(notifyError);
     const open = () => setSetup((current) => current === "required" ? current : "optional");
     window.addEventListener("sayit-open-setup", open);
     return () => window.removeEventListener("sayit-open-setup", open);
@@ -352,6 +372,11 @@ export default function App() {
         <UpdateFloatingCard suppressed={setup !== "closed"} />
         <PluginDropInstaller />
         <ShortcutConflictDialog />
+        {showEnvironment && (
+          <Modal open onClose={() => setShowEnvironment(false)} title={t("settings.setup.envStatus")} padded={false} className="max-w-xl" bodyClassName="py-1">
+            <EnvironmentStatus />
+          </Modal>
+        )}
         <ToastHost />
       </div>
       </>}

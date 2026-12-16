@@ -777,7 +777,14 @@ fn keyboard_tap_requirements(
     )
 }
 
-/// 主快捷键或任一已启用的快捷键方案用了 Caps Lock。
+/// 听写快捷键按整组注册，启动失败后可能有已保存配置却没有运行中的绑定。
+#[cfg(target_os = "macos")]
+pub(crate) fn dictation_shortcuts_registered() -> bool {
+    DICTATION_SHORTCUTS.get()
+        .and_then(|slot| slot.lock().ok())
+        .is_some_and(|set| !set.bindings.is_empty())
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn has_caps_lock_binding() -> bool {
     CAPS_LOCK_BINDINGS
@@ -839,7 +846,7 @@ pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
             handle.monitor_fn_key,
             handle.monitor_escape,
             handle.monitor_mouse_side,
-        ) == desired
+        ) == desired && crate::macos_native::keyboard_tap_enabled(handle.native)
     }) {
         return Ok(());
     }
@@ -857,6 +864,10 @@ pub(crate) fn refresh_keyboard_tap() -> Result<(), String> {
             monitor_escape,
             monitor_mouse_side,
         )?;
+        if !crate::macos_native::keyboard_tap_enabled(native) {
+            crate::macos_native::stop_keyboard_tap(native);
+            return Err("macOS 键盘监听未生效".into());
+        }
         *current = Some(KeyboardTapHandle {
             native,
             monitor_caps_lock,

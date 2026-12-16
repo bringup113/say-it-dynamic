@@ -209,6 +209,9 @@ unsafe extern "C" {
     fn sayit_macos_system_fonts_json(error: *mut *mut c_char) -> *mut c_char;
     fn sayit_macos_microphone_access() -> bool;
     fn sayit_macos_microphone_status() -> i32;
+    fn sayit_macos_capture_rejected() -> bool;
+    fn sayit_macos_post_event_allowed() -> bool;
+    fn sayit_macos_keyboard_tap_enabled(handle: *mut c_void) -> bool;
     fn sayit_macos_input_monitoring_granted() -> bool;
     fn sayit_macos_request_input_monitoring();
     fn sayit_macos_request_screen_capture();
@@ -953,6 +956,18 @@ pub(crate) fn start_keyboard_tap(
     } else {
         Ok(handle as usize)
     }
+}
+
+pub(crate) fn keyboard_tap_enabled(handle: usize) -> bool {
+    unsafe { sayit_macos_keyboard_tap_enabled(handle as *mut c_void) }
+}
+
+pub(crate) fn capture_rejected() -> bool {
+    unsafe { sayit_macos_capture_rejected() }
+}
+
+pub(crate) fn post_event_allowed() -> bool {
+    unsafe { sayit_macos_post_event_allowed() }
 }
 
 pub(crate) fn stop_keyboard_tap(handle: usize) {

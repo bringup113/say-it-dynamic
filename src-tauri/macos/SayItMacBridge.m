@@ -17,6 +17,7 @@
 #import <Vision/Vision.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
+#import <stdatomic.h>
 #import <math.h>
 #import <objc/runtime.h>
 
@@ -599,6 +600,25 @@ static bool SayItAccessibilityAccess(bool request) {
         }
     });
     return trusted;
+}
+
+// 只记录实际使用屏幕录制时发生的明确拒绝，体检本身不截图或读取窗口列表。
+static atomic_bool SayItCaptureRejected = false;
+
+static void SayItRecordCaptureAccess(NSError *error) {
+    if (error == nil) {
+        atomic_store(&SayItCaptureRejected, false);
+    } else if ([error.domain isEqualToString:SCStreamErrorDomain] && error.code == SCStreamErrorUserDeclined) {
+        atomic_store(&SayItCaptureRejected, true);
+    }
+}
+
+bool sayit_macos_capture_rejected(void) {
+    return atomic_load(&SayItCaptureRejected);
+}
+
+bool sayit_macos_post_event_allowed(void) {
+    return CGPreflightPostEventAccess();
 }
 
 static bool SayItScreenCaptureAccess(bool request) {
@@ -2783,6 +2803,7 @@ static CGImageRef SayItCaptureWindowImageInternal(
         dispatch_semaphore_t contentReady = dispatch_semaphore_create(0);
         [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *value, NSError *valueError) {
             content = value;
+            SayItRecordCaptureAccess(valueError);
             contentError = valueError;
             dispatch_semaphore_signal(contentReady);
         }];
@@ -2838,6 +2859,7 @@ static CGImageRef SayItCaptureWindowImageInternal(
         dispatch_semaphore_t captureReady = dispatch_semaphore_create(0);
         [SCScreenshotManager captureImageWithFilter:filter configuration:configuration completionHandler:^(CGImageRef image, NSError *valueError) {
             if (image != NULL) captured = CGImageRetain(image);
+            SayItRecordCaptureAccess(valueError);
             captureError = valueError;
             dispatch_semaphore_signal(captureReady);
         }];
@@ -3680,6 +3702,11 @@ void *sayit_macos_keyboard_tap_start(
     return (void *)CFBridgingRetain(owner);
 }
 
+bool sayit_macos_keyboard_tap_enabled(void *handle) {
+    SayItKeyboardTap *owner = (__bridge SayItKeyboardTap *)handle;
+    return owner.tap != NULL && CGEventTapIsEnabled(owner.tap);
+}
+
 void sayit_macos_keyboard_tap_stop(void *handle) {
     if (handle == NULL) return;
     SayItKeyboardTap *owner = CFBridgingRelease(handle);
@@ -3839,6 +3866,7 @@ API_AVAILABLE(macos(13.0))
 
 @implementation SayItSystemAudioCapture
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    SayItRecordCaptureAccess(error);
     (void)stream;
     NSString *message = error.localizedDescription ?: @"未知 ScreenCaptureKit 错误";
     dispatch_async(self.sampleQueue, ^{
@@ -3927,6 +3955,7 @@ void *sayit_macos_system_audio_start(SayItAudioCallback callback, SayItAudioErro
         dispatch_semaphore_t contentReady = dispatch_semaphore_create(0);
         [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *value, NSError *valueError) {
             content = value;
+            SayItRecordCaptureAccess(valueError);
             contentError = valueError;
             dispatch_semaphore_signal(contentReady);
         }];
@@ -3968,6 +3997,7 @@ void *sayit_macos_system_audio_start(SayItAudioCallback callback, SayItAudioErro
         __block NSError *startError = nil;
         dispatch_semaphore_t started = dispatch_semaphore_create(0);
         [capture.stream startCaptureWithCompletionHandler:^(NSError *valueError) {
+            SayItRecordCaptureAccess(valueError);
             startError = valueError;
             dispatch_semaphore_signal(started);
         }];

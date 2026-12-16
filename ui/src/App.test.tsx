@@ -11,6 +11,10 @@ const { invoke, initializeSettings, state } = vi.hoisted(() => ({
   },
 }));
 
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/platform")>(),
+  isMacOS: true,
+}));
 vi.mock("@/lib/tauri", () => ({
   CMD: {
     getSetupStatus: "get_setup_status",
@@ -89,6 +93,30 @@ describe("startup onboarding", () => {
   beforeEach(() => {
     invoke.mockReset();
     initializeSettings.mockReset().mockResolvedValue(undefined);
+  });
+
+  it("已完成引导时提示失效的输入监控并能打开环境状态", async () => {
+    invoke.mockImplementation(async (name: string) => name === "get_setup_status" ? {
+      onboardingVersion: 1,
+      checks: [{ id: "inputMonitoring", title: "输入监控权限", status: "blocked", message: "监听未启动" }],
+    } : {});
+    render(<App />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("输入监控权限");
+    fireEvent.click(screen.getByRole("button", { name: "环境状态" }));
+    expect(await screen.findByText("监听未启动")).toBeInTheDocument();
+  });
+
+  it("麦克风和屏幕录制等待授权时显示非阻断提醒", async () => {
+    invoke.mockImplementation(async (name: string) => name === "get_setup_status" ? {
+      onboardingVersion: 1,
+      checks: [
+        { id: "microphone", title: "麦克风", status: "warning" },
+        { id: "screenRecording", title: "屏幕录制权限", status: "warning" },
+      ],
+    } : {});
+    render(<App />);
+    expect(await screen.findByText(/麦克风.*屏幕录制权限/)).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it.each([
