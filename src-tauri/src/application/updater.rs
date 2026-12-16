@@ -1,7 +1,6 @@
 //! 应用内自动检查更新与安装包下载。
 //!
-//! 更新清单（`update.json`）由发版流水线用官方 Ed25519 私钥签名并同步到 CNB 与 GitHub。
-//! 客户端优先从 CNB 国内源拉取清单和安装包，失败自动回退到 GitHub；
+//! 软件更新仅使用动态版仓库发布的 Ed25519 签名清单，模型与插件走各自目录。
 //! 清单验签通过后，安装包下载完成和唤起安装前都会强制核对大小与 SHA-256。
 
 use std::collections::HashMap;
@@ -27,26 +26,15 @@ use crate::state::RuntimeState;
 pub(crate) const UPDATER_STATE_CHANGED_EVENT: &str = "updater-state-changed";
 
 const UPDATER_FORMAT_VERSION: u32 = 1;
-const UPDATER_KEY_ID: &str = "henjicc-sayit-updater-v1";
-const UPDATER_PUBLIC_KEY_BASE64: &str = "iO29iBDxg1JKC8L5At9Y953MrChEX0sSjdaLZFILUIk=";
+const UPDATER_KEY_ID: &str = "bringup113-say-it-dynamic-v1";
+const UPDATER_PUBLIC_KEY_BASE64: &str = include_str!("../../updater-public-key.txt");
 const MAX_MANIFEST_BYTES: usize = 512 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 1024 * 1024 * 1024;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
 const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(8);
 const BACKGROUND_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
-const MANIFEST_SOURCES: &[(&str, &str)] = &[
-    (
-        "cnb",
-        "https://cnb.cool/henjicc/say-it/-/releases/download/update-manifest/update.json",
-    ),
-    (
-        "github",
-        "https://github.com/henjicc/say-it/releases/download/update-manifest/update.json",
-    ),
-];
-
-const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &["cnb.cool", "github.com"];
+const RELEASE_BASE: &str = "https://github.com/bringup113/say-it-dynamic/releases/";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UpdaterPrefs {
@@ -466,7 +454,7 @@ fn verify_signed_manifest_with_key(
 }
 
 fn verify_signed_manifest(bytes: &[u8]) -> Result<UpdateManifest, String> {
-    verify_signed_manifest_with_key(bytes, UPDATER_KEY_ID, UPDATER_PUBLIC_KEY_BASE64)
+    verify_signed_manifest_with_key(bytes, UPDATER_KEY_ID, UPDATER_PUBLIC_KEY_BASE64.trim())
 }
 
 fn current_platform_spec() -> Option<(&'static str, &'static str)> {
@@ -505,9 +493,8 @@ fn validate_https_allowed_url(raw: &str) -> Result<(), String> {
     if parsed.scheme() != "https" {
         return Err(format!("更新地址必须使用 HTTPS：{raw}"));
     }
-    let host = parsed.host_str().unwrap_or("");
-    if !ALLOWED_DOWNLOAD_HOSTS.contains(&host) {
-        return Err(format!("更新地址域名不在允许列表：{host}"));
+    if !parsed.as_str().starts_with(RELEASE_BASE) {
+        return Err("更新地址必须属于动态版 GitHub Releases".into());
     }
     Ok(())
 }
@@ -707,59 +694,29 @@ enum ManifestFetchOutcome {
 }
 
 async fn fetch_verified_manifest() -> Result<ManifestFetchOutcome, String> {
-    let mut errors = Vec::new();
-    let mut not_found_count = 0usize;
-
-    for (source, url) in MANIFEST_SOURCES {
-        let (connect_t, read_t) = if *source == "cnb" {
-            (Duration::from_secs(5), Duration::from_secs(10))
-        } else {
-            (Duration::from_secs(8), Duration::from_secs(15))
-        };
-        let client = build_http_client(connect_t, read_t)?;
-        let resp = match crate::providers::shared_http::send_get_with_proxy_fallback(
-            &client,
-            || build_http_client_inner(connect_t, read_t, true),
-            url,
-            None,
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(error) => {
-                errors.push(format!("{source}: {}", error.format_chain()));
-                continue;
-            }
-        };
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            not_found_count += 1;
-            continue;
-        }
-        if !resp.status().is_success() {
-            errors.push(format!("{source}: HTTP {}", resp.status().as_u16()));
-            continue;
-        }
-        let bytes = match read_bounded_bytes(resp, MAX_MANIFEST_BYTES).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                errors.push(format!("{source}: {error}"));
-                continue;
-            }
-        };
-        match verify_signed_manifest(&bytes) {
-            Ok(manifest) => {
-                return Ok(ManifestFetchOutcome::Found { source, manifest });
-            }
-            Err(error) => {
-                errors.push(format!("{source}: {error}"));
-            }
-        }
-    }
-
-    if not_found_count == MANIFEST_SOURCES.len() {
+    let url = format!("{RELEASE_BASE}download/update-manifest/update.json");
+    let connect = Duration::from_secs(8);
+    let timeout = Duration::from_secs(15);
+    let client = build_http_client(connect, timeout)?;
+    let resp = crate::providers::shared_http::send_get_with_proxy_fallback(
+        &client,
+        || build_http_client_inner(connect, timeout, true),
+        &url,
+        None,
+    )
+    .await
+    .map_err(|error| format!("检查动态版更新失败：{}", error.format_chain()))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(ManifestFetchOutcome::NotPublishedYet);
     }
-    Err(format!("检查更新失败，无法连接更新服务器（{}）", errors.join("；")))
+    if !resp.status().is_success() {
+        return Err(format!("检查动态版更新失败：HTTP {}", resp.status().as_u16()));
+    }
+    let bytes = read_bounded_bytes(resp, MAX_MANIFEST_BYTES).await?;
+    Ok(ManifestFetchOutcome::Found {
+        source: "github",
+        manifest: verify_signed_manifest(&bytes)?,
+    })
 }
 
 enum EvaluatedUpdate {
@@ -1039,14 +996,6 @@ async fn download_from_url(
     Err("断点续传失败".into())
 }
 
-fn source_label_from_url(url: &str) -> &'static str {
-    if url.contains("cnb.cool") {
-        "cnb"
-    } else {
-        "github"
-    }
-}
-
 fn prune_other_installers(dir: &Path, keep_filename: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1131,7 +1080,7 @@ async fn run_download_task(
         if cancel_flag.load(Ordering::Acquire) {
             break;
         }
-        let src = source_label_from_url(url);
+        let src = "github";
         let owned = state
             .updater_runtime
             .inner
@@ -1583,6 +1532,7 @@ mod tests {
 
     #[test]
     fn default_channel_follows_current_build() {
+        assert_eq!(effective_channel("2.1.0-dynamic.1", None), "beta");
         assert_eq!(effective_channel("2.0.0", None), "stable");
         assert_eq!(effective_channel("2.0.0-beta.1", None), "beta");
         assert_eq!(effective_channel("2.0.0", Some("beta")), "beta");
@@ -1603,7 +1553,7 @@ mod tests {
                     "pubDate": "2026-12-06T00:00:00.000Z",
                     "prerelease": false,
                     "notes": "- 正式版",
-                    "releaseUrl": "https://github.com/henjicc/say-it/releases/tag/v2.0.0",
+                    "releaseUrl": "https://github.com/bringup113/say-it-dynamic/releases/tag/v2.0.0",
                     "assets": {}
                 },
                 "beta": null
@@ -1639,7 +1589,7 @@ mod tests {
             pub_date: "2026-12-06T00:00:00.000Z".into(),
             prerelease,
             notes: "- note".into(),
-            release_url: format!("https://github.com/henjicc/say-it/releases/tag/v{version}"),
+            release_url: format!("https://github.com/bringup113/say-it-dynamic/releases/tag/v{version}"),
             assets: HashMap::new(),
         };
         let manifest = UpdateManifest {
@@ -1675,8 +1625,10 @@ mod tests {
 
     #[test]
     fn validates_urls_and_installer_filename() {
-        assert!(validate_https_allowed_url("https://cnb.cool/henjicc/say-it/-/releases/download/v2.0.0/a.exe").is_ok());
-        assert!(validate_https_allowed_url("https://github.com/henjicc/say-it/releases/download/v2.0.0/a.exe").is_ok());
+        assert!(validate_https_allowed_url("https://cnb.cool/henjicc/say-it/-/releases/download/v2.0.0/a.exe").is_err());
+        assert!(validate_https_allowed_url("https://github.com/henjicc/say-it/releases/download/v2.0.0/a.exe").is_err());
+        assert!(validate_https_allowed_url("https://github.com/bringup113/say-it-dynamic/releases/download/v2.1.0-dynamic.2/a.dmg").is_ok());
+        assert!(validate_https_allowed_url("https://github.com/bringup113/say-it-dynamic/releases/../../../henjicc/say-it").is_err());
         assert!(validate_https_allowed_url("http://cnb.cool/a.exe").is_err());
         assert!(validate_https_allowed_url("https://evil.example/a.exe").is_err());
         assert!(validate_safe_installer_filename("SayIt_2.0.0_x64-setup.exe", ".exe").is_ok());

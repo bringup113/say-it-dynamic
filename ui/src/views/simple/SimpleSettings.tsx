@@ -20,7 +20,7 @@ import { useUiStore, type SimpleSettingsSectionKey } from "@/store/useUiStore";
 import { MicInputLevelRow } from "@/features/audio/MicControls";
 import { MicRow } from "@/views/dictation/DictationSections";
 import { ModelsPage } from "@/views/models/ModelsPage";
-import { DictationMediaRow, localizedCueLabel, SettingsMicCuePanel } from "@/views/SettingsMicCuePanel";
+import { DictationMediaRow, localizedCueLabel, MicKeepAliveRow, SettingsMicCuePanel } from "@/views/SettingsMicCuePanel";
 import { EnvironmentStatus, setupStatusQuery } from "@/views/SettingsSetupPanel";
 import { DataRootSection, useStartupSettings } from "@/views/SettingsStartupPanel";
 import { SettingsUpdateSection } from "@/views/SettingsUpdateSection";
@@ -224,6 +224,7 @@ export function SimpleSettings() {
                 <Group title={t("settings.simple.inputDeviceGroup")}>
                   <MicRow />
                   <MicInputLevelRow />
+                  <MicKeepAliveRow />
                   <DictationMediaRow />
                 </Group>
 

@@ -48,6 +48,10 @@ describe("关于", () => {
       expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("说吧!"),
     );
 
+    fireEvent.click(screen.getByRole("button", { name: "bringup113/say-it-dynamic" }));
+    expect(cmd).toHaveBeenCalledWith("openExternalLink", {
+      url: "https://github.com/bringup113/say-it-dynamic",
+    });
     fireEvent.click(screen.getByRole("button", { name: "henjicc/say-it" }));
     await waitFor(() =>
       expect(cmd).toHaveBeenCalledWith("openExternalLink", {

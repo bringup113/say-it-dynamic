@@ -1,14 +1,12 @@
+import { readFileSync } from "node:fs";
 import crypto from "node:crypto";
 
 export const UPDATER_FORMAT_VERSION = 1;
-export const UPDATER_KEY_ID = "henjicc-sayit-updater-v1";
-export const UPDATER_PUBLIC_KEY_BASE64 = "iO29iBDxg1JKC8L5At9Y953MrChEX0sSjdaLZFILUIk=";
-export const GITHUB_REPO = "henjicc/say-it";
-export const CNB_REPO = "henjicc/say-it";
+export const UPDATER_KEY_ID = "bringup113-say-it-dynamic-v1";
+export const UPDATER_PUBLIC_KEY_BASE64 = readFileSync(new URL("../src-tauri/updater-public-key.txt", import.meta.url), "utf8").trim();
+export const GITHUB_REPO = "bringup113/say-it-dynamic";
 export const MANIFEST_TAG = "update-manifest";
 export const MANIFEST_FILENAME = "update.json";
-export const SITE_LATEST_FILENAME = "latest.js";
-export const LATEST_TAG = "latest";
 export const STABLE_ALIAS_FILENAMES = Object.freeze({
   "windows-x86_64": "SayIt-x64-setup.exe",
   "macos-aarch64": "SayIt-arm64.dmg",
@@ -73,15 +71,8 @@ export function compareSemver(left, right) {
   return 0;
 }
 
-export function buildAssetUrls({ tag, filename, includeCnb = true, githubRepo = GITHUB_REPO, cnbRepo = CNB_REPO }) {
-  const encodedTag = encodeURIComponent(tag);
-  const encodedFile = encodeURIComponent(filename);
-  const urls = [];
-  if (includeCnb) {
-    urls.push(`https://cnb.cool/${cnbRepo}/-/releases/download/${encodedTag}/${encodedFile}`);
-  }
-  urls.push(`https://github.com/${githubRepo}/releases/download/${encodedTag}/${encodedFile}`);
-  return urls;
+export function buildAssetUrls({ tag, filename }) {
+  return [`https://github.com/${GITHUB_REPO}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(filename)}`];
 }
 
 export function mergeReleaseIntoManifest(previousPayload, releaseEntry, generatedAt = new Date().toISOString()) {
@@ -161,83 +152,4 @@ export function verifySignedManifest(envelope, publicKeyBase64 = UPDATER_PUBLIC_
     throw new Error(`不支持的更新清单正文版本：${parsed?.formatVersion}`);
   }
   return parsed;
-}
-
-/**
- * 生成供官网通过 `<script>` 直接从 CNB 国内读取的最新正式版元数据脚本（JSONP，无 CORS Origin 拦截）。
- * 仅使用 `channels.stable`，发布测试版不会覆盖官网稳定版下载指向。
- */
-export function buildSiteLatestScript(
-  manifestPayload,
-  { githubRepo = GITHUB_REPO, cnbRepo = CNB_REPO } = {},
-) {
-  const stable = manifestPayload?.channels?.stable;
-  if (!stable || typeof stable.version !== "string" || !stable.assets || typeof stable.assets !== "object") {
-    return null;
-  }
-  const version = stable.version.trim();
-  if (!version) return null;
-  const pickLink = (platform) => {
-    const urls = Array.isArray(stable.assets?.[platform]?.urls) ? stable.assets[platform].urls : [];
-    const primaryUrl = urls.find((url) => typeof url === "string" && url.startsWith(`https://cnb.cool/${cnbRepo}/-/releases/download/`))
-      || `https://cnb.cool/${cnbRepo}/-/releases/download/${LATEST_TAG}/${STABLE_ALIAS_FILENAMES[platform]}`;
-    const githubUrl = urls.find((url) => typeof url === "string" && url.startsWith(`https://github.com/${githubRepo}/releases/download/`))
-      || `https://github.com/${githubRepo}/releases/latest/download/${STABLE_ALIAS_FILENAMES[platform]}`;
-    return { primaryUrl, githubUrl };
-  };
-  const payload = {
-    version,
-    links: {
-      windows: pickLink("windows-x86_64"),
-      macArm: pickLink("macos-aarch64"),
-    },
-  };
-  const json = JSON.stringify(payload).replace(/</g, "\\u003c");
-  return `window.__sayitLatestRelease&&window.__sayitLatestRelease(${json});\n`;
-}
-
-/**
- * 规划 CNB 仓库需要清理的历史 Release：
- * 始终保留 `update-manifest`、`latest` 固定直链通道、最新的 `keepStable` 个正式版和最新的 `keepBeta` 个测试版，
- * 以及当前 manifest 正在引用的任意 tag，其余旧 Release 返回待删除。
- */
-export function selectCnbReleasesToPrune(releases, manifestPayload, { keepStable = 2, keepBeta = 2 } = {}) {
-  const protectedTags = new Set([MANIFEST_TAG, LATEST_TAG]);
-  if (manifestPayload?.channels?.stable?.tag) {
-    protectedTags.add(manifestPayload.channels.stable.tag);
-  }
-  if (manifestPayload?.channels?.beta?.tag) {
-    protectedTags.add(manifestPayload.channels.beta.tag);
-  }
-
-  const versioned = [];
-  for (const rel of releases) {
-    const tag = String(rel.tag_name ?? "");
-    if (!tag || tag === MANIFEST_TAG || tag === LATEST_TAG) continue;
-    const match = /^v(.+)$/.exec(tag);
-    if (!match) continue;
-    try {
-      parseSemver(match[1]);
-      versioned.push({
-        release: rel,
-        tag,
-        version: match[1],
-        prerelease: isPrerelease(match[1]) || Boolean(rel.prerelease),
-      });
-    } catch {
-      // 非语义化 tag 不自动清理，避免误删手动创建的记录。
-    }
-  }
-
-  const byVersionDesc = (a, b) => compareSemver(b.version, a.version);
-  const stables = versioned.filter((item) => !item.prerelease).sort(byVersionDesc);
-  const betas = versioned.filter((item) => item.prerelease).sort(byVersionDesc);
-
-  const keepTags = new Set(protectedTags);
-  for (const item of stables.slice(0, keepStable)) keepTags.add(item.tag);
-  for (const item of betas.slice(0, keepBeta)) keepTags.add(item.tag);
-
-  return versioned
-    .filter((item) => !keepTags.has(item.tag))
-    .map((item) => item.release);
 }

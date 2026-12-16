@@ -17,6 +17,7 @@ const AUTHOR_NAME = "痕继痕迹";
 const AUTHOR_HOME = "https://space.bilibili.com/39337803";
 const REPO_NAME = "henjicc/say-it";
 const REPO_HOME = "https://github.com/henjicc/say-it";
+const FORK_NAME = "bringup113/say-it-dynamic";
 const LICENSE_URL = `${REPO_HOME}/blob/main/LICENSE`;
 const LINK_BUTTON_CLASS =
   "-mr-2 rounded-[var(--radius-sm)] px-2 py-1 text-[13px] text-[var(--color-accent-text)] hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-ring)]";
@@ -155,7 +156,16 @@ export function AboutDialog({
               {AUTHOR_NAME}
             </button>
           </Row>
-          <Row label="GitHub">
+          <Row label={t("settings.about.fork")}>
+            <button
+              type="button"
+              onClick={() => openExternal(`https://github.com/${FORK_NAME}`, t("settings.about.githubLabel"))}
+              className={LINK_BUTTON_CLASS}
+            >
+              {FORK_NAME}
+            </button>
+          </Row>
+          <Row label={t("settings.about.upstream")}>
             <button
               type="button"
               onClick={() => openExternal(REPO_HOME, t("settings.about.githubLabel"))}
