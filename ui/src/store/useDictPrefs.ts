@@ -850,6 +850,7 @@ export interface DictPrefs extends DspParams {
   keepAliveMs: number;
   /** 麦克风常开：软件启动后保持麦克风待命，消除冷启延迟。 */
   micAlwaysOn: boolean;
+  dictationMedia: "off" | "duck" | "mute" | "pause";
   cueEnabled: boolean;
   cueStart: CueKind;
   cueEnd: CueKind;
@@ -915,6 +916,7 @@ function defaults(): DictPrefs {
     asrModel: DEFAULT_REALTIME_ASR_MODEL,
     keepAliveMs: 600000,
     micAlwaysOn: false,
+    dictationMedia: "mute",
     cueEnabled: true,
     cueHoldEnabled: true,
     cueHoldMinutes: 10,

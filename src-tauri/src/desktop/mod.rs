@@ -11,6 +11,8 @@ pub(crate) mod backend_system_audio;
 pub(crate) mod backend_system_audio;
 pub(crate) mod context_debug;
 pub(crate) mod cue_player;
+#[cfg(target_os = "macos")]
+pub(crate) mod dictation_media;
 pub(crate) mod floating_orb;
 pub(crate) mod indicator;
 pub(crate) mod mouse_gesture;

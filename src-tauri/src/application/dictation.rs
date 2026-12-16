@@ -321,6 +321,8 @@ struct DictationPrefs {
     keep_alive_ms: u64,
     /// 麦克风常开：应用启动后即保持打开，听写结束不自动释放，消除冷启延迟。
     mic_always_on: bool,
+    #[cfg(target_os = "macos")]
+    dictation_media: crate::desktop::dictation_media::Mode,
     cue_enabled: bool,
     cue_start: String,
     cue_end: String,
@@ -375,6 +377,8 @@ impl Default for DictationPrefs {
             asr_model: crate::providers::registry::default_realtime_model().into(),
             keep_alive_ms: 600_000,
             mic_always_on: false,
+            #[cfg(target_os = "macos")]
+            dictation_media: Default::default(),
             cue_enabled: true,
             cue_start: "beep-up".into(),
             cue_end: "beep-down".into(),
@@ -566,6 +570,8 @@ struct Session {
     recorded_ms: Option<u64>,
     injected_epoch: Option<u64>,
     lease: Option<AudioLease>,
+    #[cfg(target_os = "macos")]
+    media: Option<crate::desktop::dictation_media::PlaybackGuard>,
     prefs: DictationPrefs,
     /// 本次听写按前台软件解析出的后处理配置；`None` 表示尚未开始，回落全局。
     effective: Option<EffectivePostProcessing>,
@@ -633,6 +639,8 @@ impl Session {
 
     fn mark_failed(&mut self, error: String, pending_fallback: Option<PendingFallback>) {
         self.processing_cancellation.cancel();
+        #[cfg(target_os = "macos")]
+        self.media.take();
         self.phase = DictationPhase::Failed;
         self.raw_done.take();
         self.error = Some(error);
@@ -1460,6 +1468,12 @@ async fn start_session(
     crate::desktop::native_test::end();
     let lease = state.audio_session.acquire(AudioOwner::Dictation)?;
     state.audio_session.attach(&lease, "dictation")?;
+    #[cfg(target_os = "macos")]
+    let media = if assistant_request.is_none() && !cfg!(feature = "performance-acceptance") {
+        crate::desktop::dictation_media::begin(prefs.dictation_media)
+    } else {
+        None
+    };
     let mic = match start_backend_mic_inner(prefs.mic_device(), &state, &lease) {
         Ok(mic) => mic,
         Err(error) => {
@@ -1512,6 +1526,8 @@ async fn start_session(
             public_id: Some(public_id),
             sample_rate: mic.sample_rate,
             lease: Some(lease),
+            #[cfg(target_os = "macos")]
+            media,
             prefs: prefs.clone(),
             effective: Some(effective),
             inject_method,
@@ -1666,6 +1682,8 @@ fn cleanup_failed_start(state: &RuntimeState, epoch: u64) {
             if s.epoch != epoch {
                 return None;
             }
+            #[cfg(target_os = "macos")]
+            s.media.take();
             s.phase = DictationPhase::Failed;
             s.processing_cancellation.cancel();
             s.raw_done.take();
@@ -2225,6 +2243,8 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
     let operation = state.dictation_runtime.operation.clone();
     let _guard = operation.lock().await;
+    #[cfg(target_os = "macos")]
+    let media;
     let (epoch, mode, session_id, prefs, raw_done, lease, inline_follow_up, cursor_capsule, trigger, inline_demo, save_history_audio, mid_speech) = {
         let mut s = state
             .dictation_runtime
@@ -2236,6 +2256,10 @@ async fn stop(app: AppHandle) -> Result<(), String> {
             DictationPhase::Recording | DictationPhase::WaitingForVoice
         ) {
             return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            media = s.media.take();
         }
         let mid_speech = s
             .last_voice_at
@@ -2289,6 +2313,9 @@ async fn stop(app: AppHandle) -> Result<(), String> {
     if let Some(lease) = lease.as_ref() {
         pause_backend_mic_inner(&state, lease)?;
     }
+    // 排空尾音后即可恢复播放，识别、润色和麦克风保活都不占用媒体控制。
+    #[cfg(target_os = "macos")]
+    drop(media);
     let recording = if mode == Some(DictationMode::File) {
         let result = drain_file_recording(raw_done).await;
         match result {
@@ -2511,6 +2538,8 @@ async fn cancel_session(
                 )
             }),
         );
+        #[cfg(target_os = "macos")]
+        s.media.take();
         let cancelled_epoch = s.epoch;
         s.processing_cancellation.cancel();
         s.epoch = state

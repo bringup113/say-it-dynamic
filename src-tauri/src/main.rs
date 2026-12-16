@@ -248,6 +248,10 @@ fn exit_with_dev_launcher() {
 }
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    if desktop::dictation_media::run_volume_helper() {
+        return;
+    }
     #[cfg(windows)]
     if let Some(code) = ime::installer_windows::handle_cli_subcommand_if_present() {
         std::process::exit(code);

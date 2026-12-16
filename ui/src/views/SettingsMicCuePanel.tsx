@@ -9,6 +9,7 @@ import { Modal } from "@/components/ui/Modal";
 import { Switch } from "@/components/ui/Switch";
 import { notify } from "@/store/useToastStore";
 import { useT, type MessageKey } from "@/i18n";
+import { isMacOS } from "@/lib/platform";
 import { cn } from "@/lib/cn";
 import { useDictPrefs, type CueKind } from "@/store/useDictPrefs";
 import { MicInputLevelRow } from "@/features/audio/MicControls";
@@ -193,6 +194,35 @@ function CuePicker({
   );
 }
 
+export function DictationMediaRow() {
+  const t = useT();
+  const mode = useDictPrefs((s) => s.prefs.dictationMedia);
+  const patch = useDictPrefs((s) => s.patch);
+  if (!isMacOS) return null;
+  const label = t("settings.micCue.media");
+  return (
+    <Row label={label} hint={t("settings.micCue.mediaHint")} controlId="dictation-media">
+      <Select
+        id="dictation-media"
+        aria-label={label}
+        className="w-40"
+        value={mode}
+        onChange={(e) => {
+          const value = e.target.value;
+          if (value === "off" || value === "duck" || value === "mute" || value === "pause") {
+            void patch({ dictationMedia: value }).catch((error) => notify(String(error), "err"));
+          }
+        }}
+      >
+        <option value="off">{t("settings.micCue.mediaOff")}</option>
+        <option value="duck">{t("settings.micCue.mediaDuck")}</option>
+        <option value="mute">{t("settings.micCue.mediaMute")}</option>
+        <option value="pause">{t("settings.micCue.mediaPause")}</option>
+      </Select>
+    </Row>
+  );
+}
+
 export function SettingsMicCuePanel({ showMicControls = true }: { showMicControls?: boolean } = {}) {
   const t = useT();
   const prefs = useDictPrefs((s) => s.prefs);
@@ -252,6 +282,7 @@ export function SettingsMicCuePanel({ showMicControls = true }: { showMicControl
           <>
             <MicRow label={t("settings.micCue.inputDevice")} />
             <MicInputLevelRow />
+            <DictationMediaRow />
           </>
         )}
         <Row

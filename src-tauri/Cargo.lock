@@ -5126,6 +5126,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "cc",
+ "coreaudio-sys",
  "cpal",
  "ebur128",
  "ed25519-dalek",

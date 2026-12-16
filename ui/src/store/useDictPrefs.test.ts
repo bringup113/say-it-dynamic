@@ -121,6 +121,15 @@ describe("内置模板升级", () => {
       .toBe(customized.prompt);
   });
 
+  it("旧设置默认听写静音，重新加载时保留手动选择", async () => {
+    const { hydrateDictPrefs } = await import("./useDictPrefs");
+    hydrateDictPrefs({ micAlwaysOn: true });
+    expect(useDictPrefs.getState().prefs.dictationMedia).toBe("mute");
+    await useDictPrefs.getState().patch({ dictationMedia: "off" });
+    hydrateDictPrefs({ dictationMedia: "off" });
+    expect(useDictPrefs.getState().prefs.dictationMedia).toBe("off");
+  });
+
   it("重载已停用的动态指令，旧配置沿用快捷短语总开关", async () => {
     const { hydrateDictPrefs } = await import("./useDictPrefs");
     hydrateDictPrefs({ dynamicCommandsDisabled: ["money", "format"] });
