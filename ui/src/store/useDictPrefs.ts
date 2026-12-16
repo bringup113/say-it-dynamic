@@ -850,7 +850,7 @@ export interface DictPrefs extends DspParams {
   keepAliveMs: number;
   /** 麦克风常开：软件启动后保持麦克风待命，消除冷启延迟。 */
   micAlwaysOn: boolean;
-  dictationMedia: "off" | "duck" | "mute" | "pause";
+  dictationMedia: "off" | "duck" | "mute";
   cueEnabled: boolean;
   cueStart: CueKind;
   cueEnd: CueKind;
@@ -962,6 +962,10 @@ function defaults(): DictPrefs {
   };
 }
 
+function normalizeDictationMedia(value: unknown): DictPrefs["dictationMedia"] {
+  return value === "off" || value === "duck" ? value : "mute";
+}
+
 function readStored(): DictPrefs {
   const base = defaults();
   let storedCatalogVersion = SMART_TEMPLATE_CATALOG_VERSION;
@@ -1009,6 +1013,7 @@ function readStored(): DictPrefs {
   if (!isSupportedDictationModel(base.asrModel)) {
     base.asrModel = DEFAULT_REALTIME_ASR_MODEL;
   }
+  base.dictationMedia = normalizeDictationMedia(base.dictationMedia);
   base.localRules = mergeLocalRules(base.localRules);
   base.snippetsEnabled = base.snippetsEnabled !== false;
   base.snippetsHomophoneMatch = base.snippetsHomophoneMatch !== false;
@@ -1167,6 +1172,7 @@ export function hydrateDictPrefs(value: Record<string, unknown>): boolean {
   );
   const next = readStored();
   Object.assign(next, value);
+  next.dictationMedia = normalizeDictationMedia(value.dictationMedia);
   // 清理已废弃的旧字段。
   delete (next as unknown as Record<string, unknown>).activeAppContextExtractionMethod;
   delete (next as unknown as Record<string, unknown>).activeAppContextDynamic;

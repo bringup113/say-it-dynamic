@@ -1,4 +1,4 @@
-//! 每段听写独占一个管道。正常收尾或主进程退出都会关闭写端，让子进程恢复播放。
+//! 每段听写独占一个管道。正常收尾或主进程退出都会关闭写端，让子进程恢复输出。
 use coreaudio_sys::*;
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -11,8 +11,8 @@ pub(crate) enum Mode {
     Off,
     Duck,
     #[default]
+    #[serde(alias = "pause")]
     Mute,
-    Pause,
 }
 
 pub(crate) struct PlaybackGuard {
@@ -29,7 +29,7 @@ pub(crate) fn begin(mode: Mode) -> Option<PlaybackGuard> {
     let worker = std::thread::Builder::new()
         .name("dictation-media".into())
         .spawn(move || {
-            // 必须等上一次恢复完再读设备原值。播放器授权可能阻塞，不能在听写线程上等。
+            // 必须等上一次恢复完再读设备原值。
             static CONTROL: Mutex<()> = Mutex::new(());
             let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
             if end.try_recv() == Err(mpsc::TryRecvError::Empty) {
@@ -48,21 +48,13 @@ pub(crate) fn begin(mode: Mode) -> Option<PlaybackGuard> {
 }
 
 fn control_session(mode: Mode, end: mpsc::Receiver<()>) -> std::io::Result<()> {
-    let mut command = if mode == Mode::Pause {
-        let mut script = Command::new("/usr/bin/osascript");
-        script.args(["-l", "JavaScript", "-e", include_str!("dictation_pause.js")]);
-        script
-    } else {
-        let mut helper = Command::new(std::env::current_exe()?);
-        helper.arg(HELPER);
-        helper
-    };
-    let mut child = command
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg(HELPER)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
     let mut pipe = child.stdin.take().expect("piped stdin");
-    // 首次自动化授权可能跨越整段听写。子进程准备好才发一次执行许可。
+    // 子进程就绪时听写可能已经结束，此时不再修改音量。
     let result = (|| -> std::io::Result<()> {
         let mut ready = [0];
         if child
@@ -174,7 +166,7 @@ fn wait_for_change(
     read_value()
 }
 
-fn control_output(mode: Mode, mut input: impl Read) -> Result<(), i32> {
+fn control_output(mode: Mode, input: impl Read) -> Result<(), i32> {
     let device = read(
         kAudioObjectSystemObject,
         &address(
@@ -182,42 +174,83 @@ fn control_output(mode: Mode, mut input: impl Read) -> Result<(), i32> {
             kAudioObjectPropertyScopeGlobal,
         ),
     )?;
-    let mute = address(kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput);
-    let muted = read(device, &mute);
+    let output = |selector| address(selector, kAudioObjectPropertyScopeOutput);
+    control_device(
+        mode,
+        input,
+        |selector| read(device, &output(selector)),
+        |selector, value| write(device, &output(selector), value),
+    )
+}
+
+// VirtualMainVolume 同时支持主音量和分声道设备。
+const VOLUME: u32 = u32::from_be_bytes(*b"vmvc");
+const MUTE: u32 = kAudioDevicePropertyMute;
+
+fn control_device(
+    mode: Mode,
+    mut input: impl Read,
+    read_value: impl Fn(u32) -> Result<u32, i32>,
+    write_value: impl Fn(u32, u32) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let muted = read_value(MUTE);
     if matches!(muted, Ok(v) if v != 0) {
         return Ok(());
     }
-    // 硬件静音位独立于音量。只撤销本次设置的静音，不覆盖用户调过的音量。
-    if mode == Mode::Mute && muted.is_ok() && write(device, &mute, 1).is_ok() {
-        let observed = wait_for_change(|| read(device, &mute), 0);
-        wait_for_end(&mut input);
-        if read(device, &mute)? == 1 || observed == Ok(0) {
-            write(device, &mute, 0)?;
-            wait_for_change(|| read(device, &mute), 1)?;
+    if mode == Mode::Mute && muted.is_ok() && write_value(MUTE, 1).is_ok() {
+        // CoreAudio 接受写入不代表设备已静音。未生效时用主音量归零，收尾仍需撤销迟到的静音。
+        let observed = wait_for_change(|| read_value(MUTE), 0);
+        let result = if observed == Ok(1) {
+            wait_for_end(&mut input);
+            Ok(())
+        } else {
+            eprintln!("[dictation-media] 静音未确认 {observed:?}，改用主音量");
+            // 优先撤销未确认的请求，避免结束时解除用户手动设置的静音。
+            let cancel = write_value(MUTE, 0);
+            let volume = control_volume(mode, &mut input, &read_value, &write_value);
+            match cancel {
+                Ok(()) => return volume,
+                Err(error) => eprintln!("[dictation-media] 撤销静音请求失败：{error}"),
+            }
+            volume
+        };
+        if read_value(MUTE)? == 1 {
+            write_value(MUTE, 0)?;
+            wait_for_change(|| read_value(MUTE), 1)?;
         }
-        return Ok(());
+        return result;
     }
-    // AudioHardwareService.h 的 VirtualMainVolume 同时支持主音量和分声道设备。
-    let volume = address(
-        u32::from_be_bytes(*b"vmvc"),
-        kAudioObjectPropertyScopeOutput,
-    );
-    let before = read(device, &volume)?;
+    control_volume(mode, &mut input, &read_value, &write_value)
+}
+
+fn control_volume(
+    mode: Mode,
+    input: &mut impl Read,
+    read_value: impl Fn(u32) -> Result<u32, i32>,
+    write_value: impl Fn(u32, u32) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let before = read_value(VOLUME)?;
     let target = reduced_volume(mode, f32::from_bits(before));
     if target.to_bits() == before {
         return Ok(());
     }
-    write(device, &volume, target.to_bits())?;
+    write_value(VOLUME, target.to_bits())?;
     // 蓝牙等设备可能把目标值舍入到相邻档位。
-    let applied = wait_for_change(|| read(device, &volume), before).unwrap_or_else(|e| {
+    let applied = wait_for_change(|| read_value(VOLUME), before).unwrap_or_else(|e| {
         eprintln!("[dictation-media] 读取设备实际音量失败：{e}");
         target.to_bits()
     });
-    wait_for_end(&mut input);
-    let current = read(device, &volume)?;
+    if applied == before || (mode == Mode::Mute && applied != 0) {
+        eprintln!(
+            "[dictation-media] 设备未达到目标音量 {target}，实际 {}",
+            f32::from_bits(applied)
+        );
+    }
+    wait_for_end(input);
+    let current = read_value(VOLUME)?;
     if should_restore(current, applied, before, target.to_bits()) {
-        write(device, &volume, before)?;
-        wait_for_change(|| read(device, &volume), current)?;
+        write_value(VOLUME, before)?;
+        wait_for_change(|| read_value(VOLUME), current)?;
     }
     Ok(())
 }
@@ -243,6 +276,60 @@ fn should_restore(current: u32, applied: u32, before: u32, target: u32) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignored_mute_falls_back_to_zero_then_restores() {
+        use std::cell::{Cell, RefCell};
+        let volume = Cell::new(0.65f32.to_bits());
+        let writes = RefCell::new(Vec::new());
+        control_device(
+            serde_json::from_str(r#""pause""#).unwrap(),
+            std::io::empty(),
+            |key| Ok(if key == MUTE { 0 } else { volume.get() }),
+            |key, value| {
+                if key == VOLUME {
+                    writes.borrow_mut().push(f32::from_bits(value));
+                    volume.set(value);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*writes.borrow(), [0.0, 0.65]);
+    }
+
+    #[test]
+    fn restores_late_mute_after_failed_cancel() {
+        use std::cell::Cell;
+        let muted = Cell::new(0);
+        let volume = Cell::new(0.5f32.to_bits());
+        control_device(
+            Mode::Mute,
+            std::io::empty(),
+            |key| {
+                Ok(if key == MUTE {
+                    muted.get()
+                } else {
+                    volume.get()
+                })
+            },
+            |key, value| {
+                if key == VOLUME {
+                    volume.set(value);
+                    muted.set(1);
+                } else if value == 0 {
+                    if muted.get() == 0 {
+                        return Err(-1);
+                    }
+                    muted.set(0);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(muted.get(), 0);
+        assert_eq!(volume.get(), 0.5f32.to_bits());
+    }
 
     #[test]
     fn delayed_output_does_not_look_like_manual_restore() {

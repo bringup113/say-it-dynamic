@@ -125,6 +125,8 @@ describe("内置模板升级", () => {
     const { hydrateDictPrefs } = await import("./useDictPrefs");
     hydrateDictPrefs({ micAlwaysOn: true });
     expect(useDictPrefs.getState().prefs.dictationMedia).toBe("mute");
+    hydrateDictPrefs({ dictationMedia: "pause" });
+    expect(useDictPrefs.getState().prefs.dictationMedia).toBe("mute");
     await useDictPrefs.getState().patch({ dictationMedia: "off" });
     hydrateDictPrefs({ dictationMedia: "off" });
     expect(useDictPrefs.getState().prefs.dictationMedia).toBe("off");

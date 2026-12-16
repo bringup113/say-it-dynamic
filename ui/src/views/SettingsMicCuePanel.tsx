@@ -209,7 +209,7 @@ export function DictationMediaRow() {
         value={mode}
         onChange={(e) => {
           const value = e.target.value;
-          if (value === "off" || value === "duck" || value === "mute" || value === "pause") {
+          if (value === "off" || value === "duck" || value === "mute") {
             void patch({ dictationMedia: value }).catch((error) => notify(String(error), "err"));
           }
         }}
@@ -217,7 +217,6 @@ export function DictationMediaRow() {
         <option value="off">{t("settings.micCue.mediaOff")}</option>
         <option value="duck">{t("settings.micCue.mediaDuck")}</option>
         <option value="mute">{t("settings.micCue.mediaMute")}</option>
-        <option value="pause">{t("settings.micCue.mediaPause")}</option>
       </Select>
     </Row>
   );
