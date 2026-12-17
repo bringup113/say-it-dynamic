@@ -146,6 +146,11 @@ struct BarFeed {
 }
 
 impl MeetingRuntime {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_saving(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
     /// `started_at_ms` 对应的那次录制已经结束时返回 None。
     fn bar_feed(&self, started_at_ms: u64) -> Option<BarFeed> {
         let recording = self.recording.lock().ok()?;

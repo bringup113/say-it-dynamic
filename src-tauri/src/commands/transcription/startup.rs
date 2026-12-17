@@ -16,6 +16,10 @@ pub(super) fn register_job(
             .transcriptions
             .lock()
             .map_err(|_| "录音识别任务表锁定失败")?;
+        #[cfg(target_os = "macos")]
+        if state.audio_session.is_updating()? {
+            return Err("正在安装更新，请稍后再试".into());
+        }
         state.transcription_runtime.register(job_id, kind)?;
         jobs.insert(job_id.into(), cancel.clone());
     }
@@ -35,6 +39,17 @@ pub(super) fn register_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn update_blocks_new_transcription_until_cancelled() {
+        let state = RuntimeState::default();
+        assert!(state.audio_session.begin_update().unwrap());
+        let start = || register_job(&state, "job", "align", Arc::new(CancellationFlag::new(false)), |_| Ok(()));
+        assert!(start().is_err());
+        state.audio_session.cancel_update().unwrap();
+        start().unwrap();
+    }
 
     #[test]
     fn owner_registration_sees_cancellation_entry_before_any_job_event() {

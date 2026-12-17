@@ -1303,6 +1303,49 @@ pub(crate) fn dismiss_app_update_prompt(
     emit_snapshot(&app, &state)
 }
 
+#[cfg(target_os = "macos")]
+async fn open_macos_installer(
+    state: &RuntimeState,
+    command: &mut tokio::process::Command,
+    quit: impl FnOnce(),
+) -> Result<(), String> {
+    use crate::i18n::tr3;
+
+    // 和转写登记使用相同的锁顺序，避免检查空闲后又启动新任务。
+    {
+        let jobs = state.transcriptions.lock().map_err(|_| "录音识别任务表锁定失败")?;
+        if !jobs.is_empty() || !state.audio_session.begin_update()? {
+            return Err(tr3(
+                "音频任务正在运行，请先结束任务再安装更新。",
+                "音訊工作正在執行，請先結束工作再安裝更新。",
+                "Finish the active audio session before installing the update.",
+            ).into());
+        }
+    }
+    // 会议在写完文件前就会释放音频设备，阻止新录音后再确认保存状态。
+    if state.meeting_runtime.is_saving() {
+        state.audio_session.cancel_update()?;
+        return Err(tr3(
+            "会议录音正在保存，请稍后重试。",
+            "會議錄音正在儲存，請稍後重試。",
+            "Wait for the meeting recording to finish saving.",
+        ).into());
+    }
+    match command.status().await {
+        Ok(status) if status.success() => quit(),
+        result => {
+            state.audio_session.cancel_update()?;
+            let reason = match result {
+                Ok(status) => status.to_string(),
+                Err(error) => error.to_string(),
+            };
+            let message = tr3("无法打开安装包", "無法開啟安裝檔", "Could not open the installer");
+            return Err(format!("{message} ({reason})"));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn install_app_update(app: AppHandle) -> Result<(), String> {
     let state = app.state::<RuntimeState>();
@@ -1347,11 +1390,12 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("打开安装包失败：{e}"))?;
-        return Ok(());
+        return open_macos_installer(
+            &state,
+            tokio::process::Command::new("/usr/bin/open").arg(&path),
+            || app.exit(0),
+        )
+        .await;
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -1509,6 +1553,42 @@ pub(crate) fn schedule_startup_check(app: AppHandle) {
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_installer_quits_only_after_success() {
+        let state = RuntimeState::default();
+        let mut quit = false;
+        open_macos_installer(&state, &mut tokio::process::Command::new("/usr/bin/true"), || quit = true)
+            .await
+            .unwrap();
+        assert!(quit);
+        use crate::application::audio_session::AudioOwner;
+        assert!(state.audio_session.acquire(AudioOwner::Dictation).is_err());
+        assert!(state.audio_session.try_acquire_if_idle(AudioOwner::Legacy).unwrap().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_installer_preserves_recording() {
+        use crate::application::audio_session::AudioOwner;
+        let state = RuntimeState::default();
+        let recording = state.audio_session.acquire(AudioOwner::Meeting).unwrap();
+        let result = open_macos_installer(&state, &mut tokio::process::Command::new("/usr/bin/true"), || panic!()).await;
+        assert!(result.is_err());
+        assert!(state.audio_session.holds(&recording));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_installer_failure_allows_retry() {
+        let state = RuntimeState::default();
+        let generation = state.audio_session.idle_generation().unwrap();
+        let result = open_macos_installer(&state, &mut tokio::process::Command::new("/usr/bin/false"), || panic!()).await;
+        assert!(result.is_err());
+        assert!(!state.audio_session.is_updating().unwrap());
+        assert!(state.audio_session.can_release_device(generation));
+    }
 
     #[test]
     fn semver_comparison_handles_stable_and_prerelease() {

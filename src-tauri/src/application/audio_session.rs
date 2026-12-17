@@ -37,6 +37,7 @@ pub(crate) struct AudioLease {
 #[derive(Default)]
 struct AudioSessionState {
     owner: Option<AudioOwner>,
+    updating: bool,
     generation: u64,
     consumers: BTreeSet<&'static str>,
 }
@@ -47,6 +48,28 @@ pub(crate) struct AudioSessionCoordinator {
 }
 
 impl AudioSessionCoordinator {
+    // 安装期间阻止新任务，但不占用设备或改变延迟释放麦克风所依赖的 generation。
+    #[cfg(target_os = "macos")]
+    pub(crate) fn begin_update(&self) -> Result<bool, String> {
+        let mut state = self.inner.lock().map_err(|_| "音频会话锁失败")?;
+        if state.updating || state.owner.is_some() {
+            return Ok(false);
+        }
+        state.updating = true;
+        Ok(true)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn cancel_update(&self) -> Result<(), String> {
+        self.inner.lock().map_err(|_| "音频会话锁失败")?.updating = false;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn is_updating(&self) -> Result<bool, String> {
+        Ok(self.inner.lock().map_err(|_| "音频会话锁失败")?.updating)
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.inner
             .lock()
@@ -73,6 +96,9 @@ impl AudioSessionCoordinator {
     /// generation 推进失效；设备 worker 不停，由接管方复用。
     pub(crate) fn acquire(&self, owner: AudioOwner) -> Result<AudioLease, String> {
         let mut state = self.inner.lock().map_err(|_| "音频会话锁失败")?;
+        if state.updating {
+            return Err("正在安装更新，请稍后再试".into());
+        }
         if let Some(current) = state.owner {
             if current != owner && current != AudioOwner::Legacy {
                 return Err(format!("麦克风正被「{}」占用，结束后再试", current.label()));
@@ -120,7 +146,7 @@ impl AudioSessionCoordinator {
     /// 仅在完全空闲（无任何 owner，包括 Legacy 预览）时取得临时租约，不顶掉正在运行的电平预览。
     pub(crate) fn try_acquire_if_idle(&self, owner: AudioOwner) -> Result<Option<AudioLease>, String> {
         let mut state = self.inner.lock().map_err(|_| "音频会话锁失败")?;
-        if state.owner.is_some() {
+        if state.updating || state.owner.is_some() {
             return Ok(None);
         }
         state.generation = state.generation.wrapping_add(1).max(1);
