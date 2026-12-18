@@ -624,6 +624,13 @@ struct PendingFallback {
 }
 
 impl Session {
+    fn preparing_media(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.media.is_some() && self.raw_done.is_none();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     fn is_current(&self, epoch: u64) -> bool {
         self.epoch == epoch
     }
@@ -951,7 +958,7 @@ fn snapshot(state: &RuntimeState) -> Result<DictationSnapshot, String> {
         .lock()
         .map_err(|_| "听写状态锁失败")?;
     Ok(DictationSnapshot {
-        phase: s.phase,
+        phase: if s.preparing_media() { DictationPhase::Idle } else { s.phase },
         session_id: s.public_id.clone(),
         text: format!("{}{}", s.committed, s.segment),
         error: s.error.clone(),
@@ -969,6 +976,7 @@ pub(crate) fn domain_snapshot(
         .lock()
         .map_err(|_| "听写状态锁失败")?;
     let run_state = match s.phase {
+        _ if s.preparing_media() => DomainRunState::Idle,
         DictationPhase::Idle => DomainRunState::Idle,
         DictationPhase::Finishing | DictationPhase::ProcessingFile | DictationPhase::Injecting => {
             DomainRunState::Stopping
@@ -1041,7 +1049,7 @@ async fn toggle_from_shortcut(
     }
 
     crate::desktop::sync_floating_orb_window(&app)?;
-    crate::desktop::set_floating_orb_phase(&app, "recording", "聆听中…");
+    crate::desktop::set_floating_orb_phase(&app, "processing", "准备中…");
     let target_confirmed = activation_target.is_some();
     if let Err(error) = start_internal(
         app.clone(),
@@ -1146,8 +1154,8 @@ pub(crate) async fn cancel_from_floating_orb(app: AppHandle) -> Result<(), Strin
     cancel(app).await
 }
 
-pub(crate) async fn stop_assistant_follow_up(app: AppHandle) -> Result<(), String> {
-    let is_follow_up = app
+pub(crate) fn active_follow_up(app: &AppHandle) -> Result<bool, String> {
+    Ok(app
         .state::<RuntimeState>()
         .dictation_runtime
         .session
@@ -1155,8 +1163,11 @@ pub(crate) async fn stop_assistant_follow_up(app: AppHandle) -> Result<(), Strin
         .map_err(|_| "听写状态锁失败")?
         .assistant_request
         .as_ref()
-        .is_some_and(|request| request.follow_up);
-    if !is_follow_up {
+        .is_some_and(|request| request.follow_up))
+}
+
+pub(crate) async fn stop_assistant_follow_up(app: AppHandle) -> Result<(), String> {
+    if !active_follow_up(&app)? {
         return Err("当前没有正在识别的语音追问".into());
     }
     stop(app).await
@@ -1322,7 +1333,8 @@ async fn start_session(
     if prefs.cue_enabled {
         crate::desktop::warm_cue_output();
     }
-    if crate::commands::asr::is_local_asr_model(&state, &prefs.asr_model) {
+    let local_asr = crate::commands::asr::is_local_asr_model(&state, &prefs.asr_model);
+    if local_asr {
         prefs.dictation_silence_disconnect_enabled = false;
     }
     validate_rules(&prefs)?;
@@ -1475,23 +1487,24 @@ async fn start_session(
         prefs.dictation_media
     };
     #[cfg(target_os = "macos")]
-    let track_start = media_mode != crate::desktop::dictation_media::Mode::Off
-        && prefs.cue_enabled
-        && prefs.cue_start != "none";
-    #[cfg(target_os = "macos")]
-    let media = if track_start {
-        None
-    } else {
-        crate::desktop::dictation_media::begin(media_mode, None)
-    };
+    let gate_media = media_mode != crate::desktop::dictation_media::Mode::Off;
     #[cfg(not(target_os = "macos"))]
-    let track_start = false;
+    let gate_media = false;
     let mic = match start_backend_mic_inner(prefs.mic_device(), &state, &lease) {
         Ok(mic) => mic,
         Err(error) => {
             let _ = state.audio_session.release(&lease);
             return Err(error);
         }
+    };
+    #[cfg(target_os = "macos")]
+    let (media, ready) = {
+        let cue = if gate_media && prefs.cue_enabled && prefs.cue_start != "none" {
+            crate::desktop::play_start_cue(&app, &prefs.cue_start)
+        } else {
+            None
+        };
+        crate::desktop::dictation_media::begin(media_mode, cue).unzip()
     };
     let public_id = Uuid::new_v4().to_string();
     let inline_demo = !inline_follow_up
@@ -1546,8 +1559,8 @@ async fn start_session(
             trigger,
             activation_target,
             app_identity,
-            started_at: Some(Instant::now()),
-            last_activity_at: Some(Instant::now()),
+            started_at: (!gate_media).then(Instant::now),
+            last_activity_at: (!gate_media).then(Instant::now),
             assistant_request,
             history_allowed,
             save_history_audio,
@@ -1557,12 +1570,45 @@ async fn start_session(
             ..Session::default()
         };
     }
+    // 本地模型可与提示音并行加载，但此时不能绑定麦克风或对外发布录音态。
+    let prewarm = gate_media && local_asr && mode == DictationMode::Realtime;
+    #[cfg(target_os = "macos")]
+    let _guard = if let Some(ready) = ready {
+        hotkey::set_dictation_active(true);
+        drop(_guard);
+        let result = async {
+            if prewarm {
+                open_asr(app.clone(), epoch, false).await?;
+            }
+            ready.await
+        }
+        .await;
+        let guard = operation.lock().await;
+        if !asr_stream_still_wanted(&state, epoch)? {
+            return Ok(());
+        }
+        if let Err(error) = result {
+            cleanup_failed_start(&state, epoch);
+            return Err(error);
+        }
+        let mut mic = match state.backend_mic.lock() {
+            Ok(mic) => mic,
+            Err(_) => {
+                cleanup_failed_start(&state, epoch);
+                return Err("麦克风状态锁失败".into());
+            }
+        };
+        mic.begin_clean_capture(Instant::now());
+        guard
+    } else {
+        _guard
+    };
     let preroll = if mode == DictationMode::Realtime {
         crate::state::AsrPreroll::Enabled
     } else {
         crate::state::AsrPreroll::Disabled
     };
-    let (_, raw_rx) = match attach_backend_mic_raw_with_preroll(&state, preroll, true) {
+    let (_, raw_rx) = match attach_backend_mic_raw_with_preroll(&state, preroll, !gate_media) {
         Ok(value) => value,
         Err(error) => {
             cleanup_failed_start(&state, epoch);
@@ -1572,6 +1618,10 @@ async fn start_session(
     let (raw_done, raw_result) = tokio::sync::oneshot::channel();
     if let Ok(mut s) = state.dictation_runtime.session.lock() {
         if s.epoch == epoch {
+            if gate_media {
+                s.started_at = Some(Instant::now());
+                s.last_activity_at = s.started_at;
+            }
             s.raw_done = Some(raw_result);
         }
     }
@@ -1599,7 +1649,15 @@ async fn start_session(
         spawn_smart_prewarm(&app, &prefs);
     }
     if mode == DictationMode::Realtime && !prefs.dictation_silence_disconnect_enabled {
-        if let Err(error) = open_asr(app.clone(), epoch).await {
+        let result = if prewarm {
+            let id = state.dictation_runtime.session.lock()
+                .map_err(|_| "听写状态锁失败")?.asr_session_id.clone();
+            id.ok_or_else(|| "本地识别会话已关闭".to_string())
+                .and_then(|id| attach_backend_mic_to_asr_inner(&id, &state).map(|_| ()))
+        } else {
+            open_asr(app.clone(), epoch, true).await
+        };
+        if let Err(error) = result {
             cleanup_failed_start(&state, epoch);
             return Err(error);
         }
@@ -1644,24 +1702,12 @@ async fn start_session(
         start_requested_at.elapsed().as_millis() as u64,
     );
     crate::application::dev_trace::mark("trace.recordingReady", serde_json::json!({}));
-    if track_start {
-        #[cfg(target_os = "macos")]
-        {
-            let cue = crate::desktop::play_start_cue(&app, &prefs.cue_start);
-            let mut session = state
-                .dictation_runtime
-                .session
-                .lock()
-                .map_err(|_| "听写状态锁失败")?;
-            if session.is_current(epoch)
-                && matches!(session.phase, DictationPhase::Recording | DictationPhase::WaitingForVoice)
-            {
-                session.media = crate::desktop::dictation_media::begin(media_mode, cue);
-            }
+    if trigger.is_floating_orb() {
+        crate::desktop::set_floating_orb_phase(&app, "recording", "聆听中…");
+        if !gate_media {
+            play_floating_orb_cue(&app, "start", &prefs);
         }
-    } else if trigger.is_floating_orb() {
-        play_floating_orb_cue(&app, "start", &prefs);
-    } else {
+    } else if !gate_media {
         play_cue_async(app.clone(), "start", &prefs);
     }
     // 截图和 OCR 很吃 CPU，和麦克风、本地识别模型一起启动会把按下到开始录音拖慢一两百毫秒，
@@ -1700,6 +1746,8 @@ async fn start_session(
 }
 
 fn cleanup_failed_start(state: &RuntimeState, epoch: u64) {
+    hotkey::set_dictation_active(false);
+    let mut asr = None;
     let lease = state
         .dictation_runtime
         .session
@@ -1711,6 +1759,7 @@ fn cleanup_failed_start(state: &RuntimeState, epoch: u64) {
             }
             #[cfg(target_os = "macos")]
             s.media.take();
+            asr = s.asr_session_id.take();
             s.phase = DictationPhase::Failed;
             s.processing_cancellation.cancel();
             s.raw_done.take();
@@ -1725,6 +1774,9 @@ fn cleanup_failed_start(state: &RuntimeState, epoch: u64) {
             s.ime_bridge = None;
             s.lease.take()
         });
+    if let Some(id) = asr {
+        let _ = stop_asr_stream_inner(&id, state);
+    }
     crate::desktop::native_candidate::end_voice_dictation_suppression(epoch);
     if let Some(lease) = lease {
         let _ = release_backend_mic_inner(state, &lease);
@@ -2057,7 +2109,7 @@ fn spawn_raw_consumer(
                 disconnect_silent_asr(app.clone(), epoch);
             }
             if need_open {
-                if let Err(error) = tauri::async_runtime::block_on(open_asr(app.clone(), epoch)) {
+                if let Err(error) = tauri::async_runtime::block_on(open_asr(app.clone(), epoch, true)) {
                     let _ = tauri::async_runtime::block_on(fail(
                         app.clone(),
                         epoch,
@@ -2130,7 +2182,7 @@ fn asr_stream_still_wanted(state: &RuntimeState, epoch: u64) -> Result<bool, Str
         ))
 }
 
-async fn open_asr(app: AppHandle, epoch: u64) -> Result<(), String> {
+async fn open_asr(app: AppHandle, epoch: u64, attach_mic: bool) -> Result<(), String> {
     let (model, rate, dsp) = {
         let state = app.state::<RuntimeState>();
         let s = state
@@ -2173,9 +2225,11 @@ async fn open_asr(app: AppHandle, epoch: u64) -> Result<(), String> {
         let _ = stop_asr_stream_inner(&response.session_id, &state);
         return Ok(());
     }
-    if let Err(error) = attach_backend_mic_to_asr_inner(&response.session_id, &state) {
-        let _ = stop_asr_stream_inner(&response.session_id, &state);
-        return Err(error);
+    if attach_mic {
+        if let Err(error) = attach_backend_mic_to_asr_inner(&response.session_id, &state) {
+            let _ = stop_asr_stream_inner(&response.session_id, &state);
+            return Err(error);
+        }
     }
     let mut s = state
         .dictation_runtime
@@ -2286,6 +2340,10 @@ async fn stop(app: AppHandle) -> Result<(), String> {
         }
         #[cfg(target_os = "macos")]
         {
+            if s.preparing_media() {
+                drop(s);
+                return cancel_session_locked(app.clone(), None).map(|_| ());
+            }
             media = s.media.take();
             if let Some(guard) = &media {
                 guard.cancel_pending();
@@ -2514,6 +2572,14 @@ async fn cancel_session(
     let state = app.state::<RuntimeState>();
     let operation = state.dictation_runtime.operation.clone();
     let _guard = operation.lock().await;
+    cancel_session_locked(app, idle_epoch)
+}
+
+fn cancel_session_locked(
+    app: AppHandle,
+    idle_epoch: Option<u64>,
+) -> Result<Option<IdleStopped>, String> {
+    let state = app.state::<RuntimeState>();
     let mut idle_stopped = None;
     let (
         asr,
@@ -4836,6 +4902,9 @@ fn publish_state_with_text(
     let Ok(s) = state.dictation_runtime.session.lock() else {
         return;
     };
+    if s.preparing_media() {
+        return;
+    }
     let revision = next_revision(&state.snapshot_revision);
     let event = DomainEventEnvelope {
         revision,

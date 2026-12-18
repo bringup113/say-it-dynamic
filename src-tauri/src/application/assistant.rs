@@ -4367,6 +4367,9 @@ pub(crate) async fn start_follow_up_voice(app: AppHandle, hotkey: bool) -> Resul
     request.started_at = Instant::now();
     drop(state);
     crate::application::dictation::start_assistant(app.clone(), request).await?;
+    if !crate::application::dictation::active_follow_up(&app)? {
+        return Ok(());
+    }
     crate::desktop::native_answer::native_answer_voice(true, "", Some(hotkey));
     publish_follow_up_voice_input(&app, true, "");
     Ok(())

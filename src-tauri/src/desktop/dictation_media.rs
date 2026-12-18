@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -55,10 +55,18 @@ async fn wait_for_cue(cue: StartCue, end: &mut mpsc::UnboundedReceiver<()>) -> b
     }
 }
 
-pub(crate) fn begin(mode: Mode, cue: Option<StartCue>) -> Option<PlaybackGuard> {
+pub(crate) fn begin(
+    mode: Mode,
+    cue: Option<StartCue>,
+) -> Option<(
+    PlaybackGuard,
+    impl std::future::Future<Output = Result<(), String>>,
+)> {
     if mode == Mode::Off {
         return None;
     }
+    let timeout = cue.as_ref().map_or(Duration::ZERO, |c| c.duration) + Duration::from_secs(4);
+    let (confirmed, ready) = oneshot::channel();
     let (sender, mut end) = mpsc::unbounded_channel();
     let worker = tauri::async_runtime::spawn(async move {
         if let Some(cue) = cue {
@@ -70,7 +78,7 @@ pub(crate) fn begin(mode: Mode, cue: Option<StartCue>) -> Option<PlaybackGuard> 
             static CONTROL: Mutex<()> = Mutex::new(());
             let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
             if end.try_recv() == Err(mpsc::error::TryRecvError::Empty) {
-                if let Err(e) = control_session(mode, end) {
+                if let Err(e) = control_session(mode, end, confirmed) {
                     eprintln!("[dictation-media] 控制失败：{e}");
                 }
             }
@@ -80,13 +88,23 @@ pub(crate) fn begin(mode: Mode, cue: Option<StartCue>) -> Option<PlaybackGuard> 
             eprintln!("[dictation-media] 控制任务失败：{error}");
         }
     });
-    Some(PlaybackGuard {
+    let guard = PlaybackGuard {
         end: sender,
         worker,
-    })
+    };
+    Some((guard, async move {
+        match tokio::time::timeout(timeout, ready).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err("无法确认静音或降音量，请检查输出设备，或将媒体处理设为「不处理」。".into()),
+        }
+    }))
 }
 
-fn control_session(mode: Mode, mut end: mpsc::UnboundedReceiver<()>) -> std::io::Result<()> {
+fn control_session(
+    mode: Mode,
+    mut end: mpsc::UnboundedReceiver<()>,
+    confirmed: oneshot::Sender<()>,
+) -> std::io::Result<()> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg(HELPER)
         .stdin(Stdio::piped())
@@ -96,17 +114,17 @@ fn control_session(mode: Mode, mut end: mpsc::UnboundedReceiver<()>) -> std::io:
     // 子进程就绪时听写可能已经结束，此时不再修改音量。
     let result = (|| -> std::io::Result<()> {
         let mut ready = [0];
-        if child
-            .stdout
-            .take()
-            .expect("piped stdout")
-            .read(&mut ready)?
-            == 1
+        let mut output = child.stdout.take().expect("piped stdout");
+        if output.read(&mut ready)? == 1
             && ready == *b"?"
             && end.try_recv() == Err(mpsc::error::TryRecvError::Empty)
         {
             pipe.write_all(if mode == Mode::Duck { b"D" } else { b"M" })?;
-            while end.blocking_recv().is_some() {}
+            // ? 只代表进程已启动，! 才表示设备已回读确认。
+            output.read_exact(&mut ready)?;
+            if ready == *b"!" && confirmed.send(()).is_ok() {
+                while end.blocking_recv().is_some() {}
+            }
         }
         Ok(())
     })();
@@ -137,7 +155,11 @@ pub(crate) fn run_volume_helper() -> bool {
         b'D' => Mode::Duck,
         _ => return true,
     };
-    if let Err(e) = control_output(mode, input) {
+    if let Err(e) = control_output(mode, input, || {
+        if let Err(e) = output.write_all(b"!").and_then(|_| output.flush()) {
+            eprintln!("[dictation-media] 发送确认失败：{e}");
+        }
+    }) {
         eprintln!("[dictation-media] 输出设备控制失败：{e}");
     }
     true
@@ -231,7 +253,7 @@ fn default_output() -> Result<u32, i32> {
     )
 }
 
-fn control_output(mode: Mode, input: impl Read) -> Result<(), i32> {
+fn control_output(mode: Mode, input: impl Read, confirm: impl FnOnce()) -> Result<(), i32> {
     let device = default_output()?;
     let output = |selector| address(selector, kAudioObjectPropertyScopeOutput);
     control_device(
@@ -239,6 +261,7 @@ fn control_output(mode: Mode, input: impl Read) -> Result<(), i32> {
         input,
         |selector| read(device, &output(selector)),
         |selector, value| write(device, &output(selector), value),
+        confirm,
     )
 }
 
@@ -251,22 +274,25 @@ fn control_device(
     mut input: impl Read,
     read_value: impl Fn(u32) -> Result<u32, i32>,
     write_value: impl Fn(u32, u32) -> Result<(), i32>,
+    confirm: impl FnOnce(),
 ) -> Result<(), i32> {
     let muted = read_value(MUTE);
     if matches!(muted, Ok(v) if v != 0) {
+        confirm();
         return Ok(());
     }
     if mode == Mode::Mute && muted.is_ok() && write_value(MUTE, 1).is_ok() {
         // CoreAudio 接受写入不代表设备已静音。未生效时用主音量归零，收尾仍需撤销迟到的静音。
         let observed = wait_for_change(|| read_value(MUTE), 0);
         let result = if observed == Ok(1) {
+            confirm();
             wait_for_end(&mut input);
             Ok(())
         } else {
             eprintln!("[dictation-media] 静音未确认 {observed:?}，改用主音量");
             // 优先撤销未确认的请求，避免结束时解除用户手动设置的静音。
             let cancel = write_value(MUTE, 0);
-            let volume = control_volume(mode, &mut input, &read_value, &write_value);
+            let volume = control_volume(mode, &mut input, &read_value, &write_value, confirm);
             match cancel {
                 Ok(()) => return volume,
                 Err(error) => eprintln!("[dictation-media] 撤销静音请求失败：{error}"),
@@ -279,7 +305,7 @@ fn control_device(
         }
         return result;
     }
-    control_volume(mode, &mut input, &read_value, &write_value)
+    control_volume(mode, &mut input, &read_value, &write_value, confirm)
 }
 
 fn control_volume(
@@ -287,26 +313,38 @@ fn control_volume(
     input: &mut impl Read,
     read_value: impl Fn(u32) -> Result<u32, i32>,
     write_value: impl Fn(u32, u32) -> Result<(), i32>,
+    confirm: impl FnOnce(),
 ) -> Result<(), i32> {
     let before = read_value(VOLUME)?;
     let target = reduced_volume(mode, f32::from_bits(before));
     if target.to_bits() == before {
+        confirm();
         return Ok(());
     }
     write_value(VOLUME, target.to_bits())?;
     // 蓝牙等设备可能把目标值舍入到相邻档位。
-    let applied = wait_for_change(|| read_value(VOLUME), before).unwrap_or_else(|e| {
+    let observed = wait_for_change(|| read_value(VOLUME), before);
+    let applied = observed.unwrap_or_else(|e| {
         eprintln!("[dictation-media] 读取设备实际音量失败：{e}");
         target.to_bits()
     });
-    if applied == before || (mode == Mode::Mute && applied != 0) {
+    if observed.is_ok()
+        && (applied == 0
+            || (mode == Mode::Duck && f32::from_bits(applied) < f32::from_bits(before)))
+    {
+        confirm();
+        wait_for_end(input);
+    } else {
         eprintln!(
             "[dictation-media] 设备未达到目标音量 {target}，实际 {}",
             f32::from_bits(applied)
         );
     }
-    wait_for_end(input);
+    // 未确认且设备仍在原档位时也要撤回排队的写入，避免蓝牙设备稍后才降音量。
     let current = read_value(VOLUME)?;
+    if (observed.is_err() || observed == Ok(before)) && current == before {
+        return write_value(VOLUME, before);
+    }
     if should_restore(current, applied, before, target.to_bits()) {
         write_value(VOLUME, before)?;
         wait_for_change(|| read_value(VOLUME), current)?;
@@ -384,6 +422,7 @@ mod tests {
                 }
                 Ok(())
             },
+            || assert_eq!(volume.get(), 0),
         )
         .unwrap();
         assert_eq!(*writes.borrow(), [0.0, 0.65]);
@@ -416,10 +455,57 @@ mod tests {
                 }
                 Ok(())
             },
+            || assert_eq!(volume.get(), 0),
         )
         .unwrap();
         assert_eq!(muted.get(), 0);
         assert_eq!(volume.get(), 0.5f32.to_bits());
+    }
+
+    #[test]
+    fn confirms_only_after_device_reports_reduced_volume() {
+        use std::cell::Cell;
+        let volume = Cell::new(0.8f32.to_bits());
+        let confirmed = Cell::new(false);
+        control_device(
+            Mode::Duck,
+            std::io::empty(),
+            |key| Ok(if key == MUTE { 0 } else { volume.get() }),
+            |_, value| {
+                volume.set(value);
+                Ok(())
+            },
+            || {
+                assert!(f32::from_bits(volume.get()) < 0.8);
+                confirmed.set(true);
+            },
+        )
+        .unwrap();
+        assert!(confirmed.get());
+        assert_eq!(volume.get(), 0.8f32.to_bits());
+    }
+
+    #[test]
+    fn unchanged_output_does_not_enable_recording() {
+        let queued = std::cell::Cell::new(None);
+        control_device(
+            Mode::Mute,
+            std::io::empty(),
+            |key| {
+                if key == MUTE {
+                    Err(-1)
+                } else {
+                    Ok(0.8f32.to_bits())
+                }
+            },
+            |_, value| {
+                queued.set(Some(value));
+                Ok(())
+            },
+            || panic!("音量未变化时不能开始录音"),
+        )
+        .unwrap();
+        assert_eq!(queued.get(), Some(0.8f32.to_bits()));
     }
 
     #[test]

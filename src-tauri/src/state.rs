@@ -392,6 +392,7 @@ pub(crate) struct BackendMicState {
     pub(crate) buffer: Vec<f32>,
     /// 麦克风保活空闲期间保留的最近一小段滚动音频，供听写按下瞬间回补首字。
     pub(crate) idle_preroll: VecDeque<f32>,
+    pub(crate) capture_after: Option<std::time::Instant>,
     pub(crate) chunk_count: u64,
     pub(crate) last_rms: f32,
     pub(crate) processed_rms: f32,

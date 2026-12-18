@@ -2366,7 +2366,7 @@ async fn start_mouse_gesture_dictation(
         .floating_orb_runtime
         .armed
         .store(false, Ordering::Release);
-    set_floating_orb_phase(&app, "recording", "聆听中…");
+    set_floating_orb_phase(&app, "processing", "准备中…");
     crate::application::dictation::start_from_mouse_gesture(app, target, target_confirmed).await
 }
 
@@ -2505,7 +2505,7 @@ async fn handle_mouse_gesture(
         return show_mouse_gesture_armed(app, position).await;
     }
     let target = crate::active_app_context::activation_target();
-    prepare_transient_orb(&app, position, "recording", Some("聆听中…"), true).await?;
+    prepare_transient_orb(&app, position, "processing", Some("准备中…"), true).await?;
     start_mouse_gesture_dictation(app, target).await
 }
 
@@ -2673,7 +2673,7 @@ pub(crate) async fn floating_orb_activate(app: tauri::AppHandle) -> Result<(), S
             "targetConfirmed": target_confirmed,
         }),
     );
-    emit_state(&app, "recording", Some("聆听中…"));
+    emit_state(&app, "processing", Some("准备中…"));
     if let Err(error) = crate::application::dictation::start_from_floating_orb(
         app.clone(),
         target,

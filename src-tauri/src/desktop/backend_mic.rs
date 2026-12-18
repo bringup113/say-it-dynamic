@@ -17,13 +17,43 @@ fn rms_f32(samples: &[f32]) -> f32 {
     (sum / samples.len() as f32).sqrt()
 }
 
-pub(crate) fn push_backend_mic_samples(mic: &Arc<Mutex<BackendMicState>>, input: Vec<f32>) {
-    if input.is_empty() {
-        return;
+impl BackendMicState {
+    pub(crate) fn begin_clean_capture(&mut self, now: std::time::Instant) {
+        self.pending.clear();
+        self.buffer.clear();
+        self.idle_preroll.clear();
+        self.capture_after = Some(now);
     }
+
+    // 设备可能成批交付积压的旧音频，直到首个有效采样点才解除限制。
+    fn trim_before_capture(&mut self, input: &mut Vec<f32>, captured: std::time::Instant) {
+        if let Some(start) = self.capture_after {
+            let skip = (start.saturating_duration_since(captured).as_secs_f64()
+                * self.sample_rate as f64).ceil() as usize;
+            input.drain(..input.len().min(skip));
+            if !input.is_empty() {
+                self.capture_after = None;
+            }
+        }
+    }
+}
+
+pub(crate) fn push_backend_mic_samples(mic: &Arc<Mutex<BackendMicState>>, input: Vec<f32>) {
+    push_captured_samples(mic, input, std::time::Instant::now());
+}
+
+fn push_captured_samples(
+    mic: &Arc<Mutex<BackendMicState>>,
+    mut input: Vec<f32>,
+    captured: std::time::Instant,
+) {
     let Ok(mut guard) = mic.lock() else {
         return;
     };
+    guard.trim_before_capture(&mut input, captured);
+    if input.is_empty() {
+        return;
+    }
     guard.last_rms = rms_f32(&input);
     if let Some(preview) = guard.processed_preview.as_ref() {
         if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) =
@@ -239,14 +269,30 @@ pub(crate) fn build_backend_mic_stream(
         }
     };
 
+    // 将 CPAL 的采集时钟对齐到进程单调时钟。回调晚到时沿用之前的基准，
+    // 避免把排队延迟算成新采集的语音。
+    let mut anchor: Option<(cpal::StreamInstant, std::time::Instant)> = None;
+    let mut capture_time = move |info: &cpal::InputCallbackInfo| {
+        let stamp = info.timestamp();
+        let now = std::time::Instant::now();
+        let callback = anchor
+            .and_then(|(previous, at)| stamp.callback.duration_since(&previous).map(|d| at + d))
+            .unwrap_or(now)
+            .min(now);
+        anchor = Some((stamp.callback, callback));
+        callback - stamp.callback.duration_since(&stamp.capture).unwrap_or_default()
+    };
+
     match config.sample_format() {
         cpal::SampleFormat::F32 => device
             .build_input_stream(
                 &stream_config,
-                move |data: &[f32], _| {
-                    push_backend_mic_samples(
+                move |data: &[f32], info| {
+                    let captured = capture_time(info);
+                    push_captured_samples(
                         &mic,
                         interleaved_to_mono_f32_from_f32(data, channels),
+                        captured,
                     );
                 },
                 error_callback(),
@@ -256,10 +302,12 @@ pub(crate) fn build_backend_mic_stream(
         cpal::SampleFormat::I16 => device
             .build_input_stream(
                 &stream_config,
-                move |data: &[i16], _| {
-                    push_backend_mic_samples(
+                move |data: &[i16], info| {
+                    let captured = capture_time(info);
+                    push_captured_samples(
                         &mic,
                         interleaved_to_mono_f32_from_i16(data, channels),
+                        captured,
                     );
                 },
                 error_callback(),
@@ -269,10 +317,12 @@ pub(crate) fn build_backend_mic_stream(
         cpal::SampleFormat::U16 => device
             .build_input_stream(
                 &stream_config,
-                move |data: &[u16], _| {
-                    push_backend_mic_samples(
+                move |data: &[u16], info| {
+                    let captured = capture_time(info);
+                    push_captured_samples(
                         &mic,
                         interleaved_to_mono_f32_from_u16(data, channels),
+                        captured,
                     );
                 },
                 error_callback(),
@@ -1050,6 +1100,27 @@ mod tests {
             }
             _ => panic!("expected raw PCM tail"),
         }
+    }
+
+    #[test]
+    fn clean_capture_excludes_idle_pending_and_partial_audio() {
+        let mut mic = BackendMicState {
+            sample_rate: 16000,
+            idle_preroll: VecDeque::from([1.0]),
+            pending: VecDeque::from([vec![1.0]]),
+            buffer: vec![1.0],
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        mic.begin_clean_capture(start);
+        assert!(mic.pending.is_empty() && mic.buffer.is_empty() && mic.idle_preroll.is_empty());
+        let mut stale = vec![1.0; 32];
+        mic.trim_before_capture(&mut stale, start - Duration::from_millis(3));
+        assert!(stale.is_empty());
+        let mut block = vec![1.0; 32];
+        block[16..].fill(0.25);
+        mic.trim_before_capture(&mut block, start - Duration::from_millis(1));
+        assert_eq!(block, vec![0.25; 16]);
     }
 
     #[test]
