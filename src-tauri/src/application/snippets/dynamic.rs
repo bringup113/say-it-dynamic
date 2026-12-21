@@ -2,19 +2,69 @@
 use num::{BigInt, BigRational, Signed, Zero};
 
 pub(crate) fn expand(input: &str, disabled: &[String]) -> Option<String> {
+    expand_command(sentence(&normalize(input)), disabled, false)
+}
+
+pub(crate) fn expand_selection(
+    selected: &str,
+    spoken: &str,
+    disabled: &[String],
+) -> Option<String> {
+    let selected = selection_operand(selected, disabled)?;
+    let spoken = normalize(spoken);
+    let command = request_body(sentence(&spoken));
+    let only = strip_suffix(command, &["只要结果"]).or_else(|| {
+        command
+            .strip_prefix("只要结果")
+            .map(|s| s.trim_start_matches([',', ' ']))
+    });
+    let command = only.unwrap_or(command).trim();
+    if command.is_empty() {
+        return None;
+    }
+    // 保留分隔空格，避免把选中的 13 和口述的 700 当作 13700。
+    expand_command(&format!("{selected} {command}"), disabled, only.is_some())
+}
+
+pub(crate) fn selection_operand(selected: &str, disabled: &[String]) -> Option<String> {
+    let selected = normalize(selected.trim());
+    // 选区必须是完整的操作数，不能让选区末尾的运算符与口述片段拼成指令。
     let enabled = |key: &str| !disabled.iter().any(|k| k == key);
-    let normalized: String = input
+    let amount = selected.strip_prefix("人民币").unwrap_or(&selected).trim();
+    let amount = amount.strip_suffix('元').unwrap_or(amount);
+    let numeric = ["arithmetic", "percent", "money", "chinese", "format"]
+        .iter()
+        .any(|key| enabled(key))
+        && number(amount).is_some();
+    let date = enabled("date") && convert_date(&selected, "数字日期").is_some();
+    let units = enabled("units")
+        && UNITS
+            .iter()
+            .flat_map(|group| group.iter())
+            .any(|(unit, _)| selected.strip_suffix(unit).and_then(number).is_some());
+    if !numeric && !date && !units {
+        return None;
+    }
+    Some(selected)
+}
+
+fn normalize(input: &str) -> String {
+    input
         .chars()
         .map(|c| match c {
             '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
             '负' => '-',
             _ => c,
         })
-        .collect();
-    let text = normalized
-        .trim()
-        .trim_end_matches(['。', '！', '？', '!', '?', '.'])
-        .trim();
+        .collect()
+}
+
+fn sentence(input: &str) -> &str {
+    input.trim().trim_end_matches(['。', '!', '?', '.']).trim()
+}
+
+fn expand_command(text: &str, disabled: &[String], result_only: bool) -> Option<String> {
+    let enabled = |key: &str| !disabled.iter().any(|k| k == key);
     if let Some((value, target)) = conversion_request(text) {
         if enabled("money") && matches!(target, "大写" | "金额大写" | "人民币大写" | "中文大写")
         {
@@ -82,12 +132,12 @@ pub(crate) fn expand(input: &str, disabled: &[String]) -> Option<String> {
         }
     }
     if enabled("percent") {
-        if let Some(result) = percentage(expr) {
+        if let Some(result) = percentage(expr, result_only) {
             return Some(result);
         }
     }
     if enabled("arithmetic") {
-        return arithmetic(expr, asked.is_some());
+        return arithmetic(expr, asked.is_some(), result_only);
     }
     None
 }
@@ -205,7 +255,7 @@ fn convert_units(expr: &str) -> Option<String> {
     None
 }
 
-fn percentage(expr: &str) -> Option<String> {
+fn percentage(expr: &str, result_only: bool) -> Option<String> {
     let (base, rate) =
         if let Some((base, discount)) = expr.strip_suffix('折').and_then(|s| s.split_once('打')) {
             let mut rate = decimal(discount)?;
@@ -235,6 +285,9 @@ fn percentage(expr: &str) -> Option<String> {
         };
     let base = base.trim().strip_suffix('元').unwrap_or(base);
     let result = decimal(base)? * &rate / BigInt::from(100);
+    if result_only {
+        return Some(display(&result));
+    }
     Some(format!(
         "{} × {}% = {}",
         number(base)?,
@@ -243,7 +296,7 @@ fn percentage(expr: &str) -> Option<String> {
     ))
 }
 
-fn arithmetic(expr: &str, asked: bool) -> Option<String> {
+fn arithmetic(expr: &str, asked: bool, result_only: bool) -> Option<String> {
     for (word, symbol) in [
         ("加上", "+"),
         ("加", "+"),
@@ -279,6 +332,9 @@ fn arithmetic(expr: &str, asked: bool) -> Option<String> {
             _ => return None,
         };
         let output = display(&result);
+        if result_only {
+            return Some(output);
+        }
         let relation = if is_terminating(&result) { "=" } else { "≈" };
         return Some(format!(
             "{} {symbol} {} {relation} {output}",
@@ -290,7 +346,7 @@ fn arithmetic(expr: &str, asked: bool) -> Option<String> {
 }
 
 // 只在指令开头接收请求语，在转换动词的位置容忍“转位”。不从聊天正文提取子串。
-fn conversion_request(mut text: &str) -> Option<(&str, &str)> {
+fn request_body(mut text: &str) -> &str {
     for prefixes in [
         &["麻烦你", "麻烦", "请你", "请"][..],
         &["帮我", "帮忙", "给我"],
@@ -300,7 +356,11 @@ fn conversion_request(mut text: &str) -> Option<(&str, &str)> {
             text = rest.trim_start();
         }
     }
-    let text = text.strip_suffix('吧').unwrap_or(text).trim_end();
+    text.strip_suffix('吧').unwrap_or(text).trim_end()
+}
+
+fn conversion_request(text: &str) -> Option<(&str, &str)> {
+    let text = request_body(text);
     let (value, target) = [
         "转换为",
         "转换成",

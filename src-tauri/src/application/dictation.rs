@@ -932,6 +932,12 @@ fn current_prefs(state: &RuntimeState) -> Result<DictationPrefs, String> {
     .map_err(|e| format!("语音输入配置无效：{e}"))
 }
 
+/// 快捷短语总开关关闭时，选区编辑直接走普通编辑流程。
+pub(crate) fn selection_commands(state: &RuntimeState) -> Result<Option<Vec<String>>, String> {
+    let prefs = current_prefs(state)?;
+    Ok(prefs.snippets_enabled.then_some(prefs.dynamic_commands_disabled))
+}
+
 /// 开发者页标出当前模型用：智能处理选的供应商和模型，模型为空表示用供应商配置里的模型。
 pub(crate) fn smart_llm_selection(state: &RuntimeState) -> Result<(String, String), String> {
     let prefs = current_prefs(state)?;

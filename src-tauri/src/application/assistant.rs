@@ -1515,35 +1515,44 @@ pub(crate) async fn assistant_start(app: AppHandle, action: AssistantAction) -> 
     assistant_start_for_target(app, action, target).await
 }
 
+fn prepare_selection_edit(
+    state: &RuntimeState,
+    prefs: &AssistantPreferences,
+    selected: &str,
+) -> Result<(), String> {
+    if let Some(disabled) = super::dictation::selection_commands(state)? {
+        if super::snippets::selection_operand(selected, &disabled).is_some() {
+            return Ok(());
+        }
+    }
+    // 普通文本在开麦前确认编辑模型可用，避免无效的语音识别请求。
+    let feature = &prefs.edit_selection;
+    if let Some(spec) = super::smart_text::local_edit_spec(state, &feature.llm_provider_id)? {
+        tauri::async_runtime::spawn(async move {
+            let _ = crate::providers::local_llm::prewarm(&spec).await;
+        });
+        return Ok(());
+    }
+    active_template(feature, AssistantAction::EditSelection.task_kind())?;
+    super::smart_text::validate_available_for(
+        state,
+        Some(&feature.llm_provider_id),
+        Some(&feature.llm_model),
+    )
+}
+
 async fn assistant_start_for_target(
     app: AppHandle,
     action: AssistantAction,
     initial_target: Option<ActivationTarget>,
 ) -> Result<(), String> {
+    let prefs = current_assistant_prefs(&app.state::<RuntimeState>())?;
     {
         let state = app.state::<RuntimeState>();
-        let prefs = preferences_from_value(
-            &state
-                .app_settings
-                .lock()
-                .map_err(|_| "应用配置锁失败")?
-                .assistant_prefs,
-        )?;
-        let local_edit = match action {
-            AssistantAction::EditSelection => crate::application::smart_text::local_edit_spec(
-                &state,
-                &feature_preferences(&prefs, action).llm_provider_id,
-            )?,
-            _ => None,
-        };
-        match (action, local_edit) {
-            // 说话的同时加载本地模型，松手后不用再等；加载失败时正式整理会报出原因。
-            (_, Some(spec)) => {
-                tauri::async_runtime::spawn(async move {
-                    let _ = crate::providers::local_llm::prewarm(&spec).await;
-                });
-            }
-            (AssistantAction::TranslateSpeech, None) => {
+        match action {
+            // 数字选区可由本地指令完成，等拿到选区后再决定是否预热模型。
+            AssistantAction::EditSelection => {}
+            AssistantAction::TranslateSpeech => {
                 let explicit_acp = prefs.translate_speech.llm_provider_id != "default"
                     && crate::application::translation::is_acp_llm_target(
                         &state,
@@ -1588,7 +1597,7 @@ async fn assistant_start_for_target(
                     }
                 }
             }
-            (AssistantAction::EditSelection | AssistantAction::Ask, None) => {
+            AssistantAction::Ask => {
                 let feature = feature_preferences(&prefs, action);
                 active_template(feature, action.task_kind())?;
                 crate::application::smart_text::validate_available_for(
@@ -1627,20 +1636,22 @@ async fn assistant_start_for_target(
             (None, pending, target)
         }
         AssistantAction::EditSelection => {
-            match capture_selection_for_target(&app, initial_target, true).await {
-                Ok((snapshot, target)) if snapshot.text.is_empty() => {
-                    // 选中上一次输入要按方向键，留到说完话、松开快捷键之后再做（见 `process`）；
-                    // 这里只确认有可改的上一次输入，没有就当场报错。
-                    if snapshot.secure || last_delivery_for(&app, target)?.is_none() {
-                        return Err(NO_SELECTION_ERROR.into());
-                    }
-                    (None, None, Some(target))
+            let (snapshot, target) = capture_selection_for_target(&app, initial_target, true).await?;
+            if snapshot.truncated {
+                return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into());
+            }
+            let state = app.state::<RuntimeState>();
+            if snapshot.text.is_empty() {
+                // 松开快捷键后才回选并核对上一次输入，开麦前只用它判断能否本地处理。
+                if snapshot.secure {
+                    return Err(NO_SELECTION_ERROR.into());
                 }
-                Ok((snapshot, _)) if snapshot.truncated => {
-                    return Err("选中文本过长，为避免只处理部分内容，已停止选区编辑".into())
-                }
-                Ok((snapshot, target)) => (Some(snapshot), None, Some(target)),
-                Err(error) => return Err(error),
+                let last = last_delivery_for(&app, target)?.ok_or(NO_SELECTION_ERROR)?;
+                prepare_selection_edit(&state, &prefs, &last)?;
+                (None, None, Some(target))
+            } else {
+                prepare_selection_edit(&state, &prefs, &snapshot.text)?;
+                (Some(snapshot), None, Some(target))
             }
         }
     };
@@ -2253,6 +2264,11 @@ async fn process_llm_action(
     }
     let feature = feature_preferences(prefs, action);
     if action == AssistantAction::EditSelection {
+        if let Some(disabled) = super::dictation::selection_commands(state)? {
+            if let Some(output) = super::snippets::expand_selection(selected_text, spoken_text, &disabled) {
+                return Ok(output);
+            }
+        }
         if let Some(spec) = crate::application::smart_text::local_edit_spec(state, &feature.llm_provider_id)? {
             return crate::application::smart_text::local_edit_selection(
                 state,
@@ -2265,6 +2281,13 @@ async fn process_llm_action(
         }
     }
     let selected_template = active_template(feature, action.task_kind())?;
+    if action == AssistantAction::EditSelection {
+        crate::application::smart_text::validate_available_for(
+            state,
+            Some(&feature.llm_provider_id),
+            Some(&feature.llm_model),
+        )?;
+    }
     let corrections = String::new();
     let redact_enabled = state
         .app_settings
@@ -5172,6 +5195,58 @@ pub(crate) fn respond_assistant_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn selection_commands_run_before_the_edit_model_and_respect_switches() {
+        let state = RuntimeState::default();
+        let mut prefs = AssistantPreferences::default();
+        prefs.edit_selection.templates.clear();
+        state.app_settings.lock().unwrap().dictation_prefs = serde_json::json!({});
+        assert!(prepare_selection_edit(&state, &prefs, "13700").is_ok());
+        assert!(prepare_selection_edit(&state, &prefs, "订单13700").is_err());
+        let edit = |selected, spoken| {
+            process_llm_action(
+                &state,
+                AssistantAction::EditSelection,
+                selected,
+                spoken,
+                "",
+                &prefs,
+                None,
+            )
+        };
+        for (selected, spoken, expected) in [
+            ("13700", "乘以2", "13700 × 2 = 27400"),
+            ("13700", "乘以2，只要结果。", "27400"),
+            ("1", "除以三，只要结果", "0.333333333333"),
+            ("13700", "打八五折", "13700 × 85% = 11645"),
+            ("13700", "只要结果，打八五折", "11645"),
+            ("13700", "转为大写", "壹万叁仟柒佰元整"),
+            ("一百零二", "转阿拉伯数字", "102"),
+            ("1.27米", "请帮我换算成毫米", "1270毫米"),
+            ("13700", "保留两位小数", "13700.00"),
+            ("2012年12月1日", "转位英文缩写", "Dec 1, 2012"),
+        ] {
+            assert_eq!(edit(selected, spoken).await.unwrap(), expected, "{selected} / {spoken}");
+        }
+        for (selected, spoken) in [
+            ("订单13700", "乘以2"),
+            ("10加", "2"),
+            ("13700", "乘以2并解释"),
+            ("13", "700乘以2"),
+            ("13700", "改写得更正式"),
+        ] {
+            assert!(edit(selected, spoken).await.is_err());
+        }
+        state.app_settings.lock().unwrap().dictation_prefs =
+            serde_json::json!({"dynamicCommandsDisabled":["arithmetic"]});
+        assert!(edit("13700", "乘以2").await.is_err());
+        assert_eq!(edit("13700", "加千分位").await.unwrap(), "13,700");
+        state.app_settings.lock().unwrap().dictation_prefs =
+            serde_json::json!({"snippetsEnabled":false});
+        assert!(prepare_selection_edit(&state, &prefs, "13700").is_err());
+        assert!(edit("13700", "加千分位").await.is_err());
+    }
 
     #[test]
     fn extracts_urls_and_deduplicates_markdown_citations() {

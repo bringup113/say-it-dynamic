@@ -5,6 +5,7 @@
 //! - 内置输入法侧复用同一份短语库，支持自定义打字短码（首位候选）与触发词全拼/简拼。
 
 mod dynamic;
+pub(crate) use dynamic::{expand_selection, selection_operand};
 
 use std::sync::{OnceLock, RwLock};
 
