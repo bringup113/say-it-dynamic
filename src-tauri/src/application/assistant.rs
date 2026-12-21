@@ -5203,6 +5203,7 @@ mod tests {
         prefs.edit_selection.templates.clear();
         state.app_settings.lock().unwrap().dictation_prefs = serde_json::json!({});
         assert!(prepare_selection_edit(&state, &prefs, "13700").is_ok());
+        assert!(prepare_selection_edit(&state, &prefs, "1+1").is_ok());
         assert!(prepare_selection_edit(&state, &prefs, "订单13700").is_err());
         let edit = |selected, spoken| {
             process_llm_action(
@@ -5216,6 +5217,7 @@ mod tests {
             )
         };
         for (selected, spoken, expected) in [
+            ("1+1", "计算结果", "1+1=2"),
             ("13700", "乘以2", "13700 × 2 = 27400"),
             ("13700", "乘以2，只要结果。", "27400"),
             ("1", "除以三，只要结果", "0.333333333333"),

@@ -1,4 +1,6 @@
 //! 只处理整句中文指令，无法确定含义时交回正常听写。
+mod formula;
+
 use num::{BigInt, BigRational, Signed, Zero};
 
 pub(crate) fn expand(input: &str, disabled: &[String]) -> Option<String> {
@@ -10,25 +12,149 @@ pub(crate) fn expand_selection(
     spoken: &str,
     disabled: &[String],
 ) -> Option<String> {
-    let selected = selection_operand(selected, disabled)?;
     let spoken = normalize(spoken);
     let command = request_body(sentence(&spoken));
-    let only = strip_suffix(command, &["只要结果"]).or_else(|| {
-        command
-            .strip_prefix("只要结果")
+    let only_phrases = [
+        "只要结果",
+        "只要答案",
+        "只给我结果",
+        "只告诉我结果",
+        "只输出结果",
+        "只显示结果",
+        "只保留结果",
+        "不要公式",
+    ];
+    let only = strip_suffix(command, &only_phrases).or_else(|| {
+        only_phrases
+            .iter()
+            .find_map(|word| command.strip_prefix(word))
             .map(|s| s.trim_start_matches([',', ' ']))
     });
-    let command = only.unwrap_or(command).trim();
-    if command.is_empty() {
-        return None;
-    }
+    let command = request_body(only.unwrap_or(command).trim());
+    let command = strip_subject(command)
+        .trim_end_matches(['呢', '啊', '呀'])
+        .trim_end();
+    let calculation = [
+        "计算一下",
+        "计算出",
+        "计算",
+        "算一下",
+        "算一算",
+        "算出来",
+        "算出",
+        "算算",
+        "算",
+    ]
+    .iter()
+    .find_map(|prefix| command.strip_prefix(prefix));
+    let body = strip_subject(
+        calculation
+            .unwrap_or(command)
+            .trim_start_matches([',', ' ']),
+    );
+    let selected = match selection_operand(selected, disabled)? {
+        Selection::Formula(result) => {
+            match body {
+                "" if calculation.is_some() || only.is_some() => {}
+                "等于多少" | "是多少" | "等于几" | "得多少" | "得几" | "多少" | "结果"
+                | "结果是多少" | "结果等于多少" | "答案是多少" | "等于" | "=" => {
+                }
+                _ => return None,
+            }
+            let output = display(&result);
+            if only.is_some() {
+                return Some(output);
+            }
+            let relation = if is_terminating(&result) { "=" } else { "≈" };
+            let expr = selected
+                .trim()
+                .strip_suffix(['=', '＝'])
+                .unwrap_or(selected.trim());
+            return Some(format!("{expr}{relation}{output}"));
+        }
+        Selection::Value(value) => value,
+    };
+    let command = selection_command(body)?;
     // 保留分隔空格，避免把选中的 13 和口述的 700 当作 13700。
     expand_command(&format!("{selected} {command}"), disabled, only.is_some())
 }
 
-pub(crate) fn selection_operand(selected: &str, disabled: &[String]) -> Option<String> {
+fn strip_subject(command: &str) -> &str {
+    [
+        "这个公式",
+        "这个算式",
+        "这道题",
+        "这个数字",
+        "这个金额",
+        "这个日期",
+        "这个数",
+        "这个",
+    ]
+    .iter()
+    .find_map(|prefix| command.strip_prefix(prefix))
+    .unwrap_or(command)
+    .trim_start()
+}
+
+const QUESTIONS: &[&str] = &["等于多少", "是多少", "等于几", "等于", "="];
+
+fn selection_command(command: &str) -> Option<String> {
+    if command.is_empty() {
+        return None;
+    }
+    if let Some(places) = command
+        .strip_prefix("小数点后保留")
+        .or_else(|| command.strip_prefix("保留小数点后"))
+        .and_then(|s| s.strip_suffix('位'))
+    {
+        return Some(format!("保留{places}位小数"));
+    }
+    let rate = strip_suffix(command, QUESTIONS).unwrap_or(command);
+    if rate.starts_with("百分之") || rate.strip_suffix('%').and_then(number).is_some() {
+        return Some(format!("的{command}"));
+    }
+    for (from, to) in [
+        ("乘一下", "乘以"),
+        ("加一下", "加"),
+        ("减一下", "减"),
+        ("除一下", "除以"),
+        ("打个", "打"),
+        ("打一个", "打"),
+        ("相当于多少", "等于多少"),
+        ("是多少", "等于多少"),
+        ("有多少", "等于多少"),
+        ("变成", "转成"),
+        ("改为", "转成"),
+        ("改成", "转成"),
+        ("换为", "转成"),
+    ] {
+        if let Some(rest) = command.strip_prefix(from) {
+            return Some(format!("{to}{rest}"));
+        }
+    }
+    Some(
+        match command {
+            "大写" | "大写金额" | "用大写表示" => "转为金额大写",
+            "用中文数字表示" | "中文数字" => "转中文数字",
+            "用阿拉伯数字表示" | "阿拉伯数字" => "转阿拉伯数字",
+            "加个千分位" | "加上千分位" | "加上千分位分隔符" => "加千分位",
+            "用英文日期表示" | "英文日期" => "转英文日期",
+            "英文简写" | "英文缩写" => "转英文缩写",
+            "中文日期" => "转中文日期",
+            _ => command,
+        }
+        .to_owned(),
+    )
+}
+
+pub(crate) enum Selection {
+    Value(String),
+    Formula(BigRational),
+}
+
+pub(crate) fn selection_operand(selected: &str, disabled: &[String]) -> Option<Selection> {
     let selected = normalize(selected.trim());
-    // 选区必须是完整的操作数，不能让选区末尾的运算符与口述片段拼成指令。
+    // 数值与完整算式分开处理，避免把选区末尾的运算符和口述片段拼成指令。
     let enabled = |key: &str| !disabled.iter().any(|k| k == key);
     let amount = selected.strip_prefix("人民币").unwrap_or(&selected).trim();
     let amount = amount.strip_suffix('元').unwrap_or(amount);
@@ -36,16 +162,22 @@ pub(crate) fn selection_operand(selected: &str, disabled: &[String]) -> Option<S
         .iter()
         .any(|key| enabled(key))
         && number(amount).is_some();
-    let date = enabled("date") && convert_date(&selected, "数字日期").is_some();
+    let date = convert_date(&selected, "数字日期").is_some();
     let units = enabled("units")
         && UNITS
             .iter()
             .flat_map(|group| group.iter())
             .any(|(unit, _)| selected.strip_suffix(unit).and_then(number).is_some());
-    if !numeric && !date && !units {
+    if date {
+        return enabled("date").then_some(Selection::Value(selected));
+    }
+    if numeric || units {
+        return Some(Selection::Value(selected));
+    }
+    if !enabled("arithmetic") || (selected.contains('%') && !enabled("percent")) {
         return None;
     }
-    Some(selected)
+    formula::evaluate(&selected).map(Selection::Formula)
 }
 
 fn normalize(input: &str) -> String {
@@ -66,7 +198,11 @@ fn sentence(input: &str) -> &str {
 fn expand_command(text: &str, disabled: &[String], result_only: bool) -> Option<String> {
     let enabled = |key: &str| !disabled.iter().any(|k| k == key);
     if let Some((value, target)) = conversion_request(text) {
-        if enabled("money") && matches!(target, "大写" | "金额大写" | "人民币大写" | "中文大写")
+        if enabled("money")
+            && matches!(
+                target,
+                "大写" | "金额大写" | "大写金额" | "人民币大写" | "中文大写"
+            )
         {
             let amount = value.strip_prefix("人民币").unwrap_or(value).trim();
             return money(&number(amount.strip_suffix('元').unwrap_or(amount))?);
@@ -124,7 +260,7 @@ fn expand_command(text: &str, disabled: &[String], result_only: bool) -> Option<
             return Some(format_decimal(&decimal(value)?, places, true));
         }
     }
-    let asked = strip_suffix(text, &["等于多少", "是多少", "等于几", "等于", "="]);
+    let asked = strip_suffix(text, QUESTIONS);
     let expr = asked.unwrap_or(text);
     if enabled("units") {
         if let Some(result) = convert_units(expr) {
@@ -583,6 +719,82 @@ fn money(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_formulas_keep_the_original_expression() {
+        for (expr, command, expected) in [
+            ("1+1", "等于多少？", "1+1=2"),
+            ("1+1", "计算结果", "1+1=2"),
+            ("100*85%", "算一下", "100*85%=85"),
+            ("100+200-50", "帮我计算", "100+200-50=250"),
+            ("(100+200)*2", "结果是多少", "(100+200)*2=600"),
+            ("1+1", "只要结果", "2"),
+            ("1+1", "算一下这个公式", "1+1=2"),
+            ("２ ＋ 3 × 4 =", "请帮我算一下吧。", "２ ＋ 3 × 4 =14"),
+            ("-0.1+0.2", "算一算", "-0.1+0.2=0.1"),
+            ("1/3", "得多少", "1/3≈0.333333333333"),
+            ("8/2/2", "算一下，只告诉我结果", "2"),
+        ] {
+            assert_eq!(
+                expand_selection(expr, command, &[]).as_deref(),
+                Some(expected),
+                "{expr} / {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn selection_respects_intent_and_categories() {
+        for (selected, spoken, category, expected) in [
+            (
+                "13700",
+                "麻烦帮我乘一下二",
+                "arithmetic",
+                "13700 × 2 = 27400",
+            ),
+            ("100", "算一下20%是多少", "percent", "100 × 20% = 20"),
+            ("12元", "改成大写金额", "money", "壹拾贰元整"),
+            ("100", "乘以85%", "percent", "100 × 85% = 85"),
+            ("100", "帮我打个八五折吧", "percent", "100 × 85% = 85"),
+            ("100", "算一下百分之二十是多少", "percent", "100 × 20% = 20"),
+            ("12元", "帮我改成人民币大写", "money", "壹拾贰元整"),
+            ("一百零二", "换成阿拉伯数字吧", "chinese", "102"),
+            ("1.27米", "相当于多少毫米", "units", "1270毫米"),
+            ("12.348", "小数点后保留两位", "format", "12.35"),
+            (
+                "2024-02-29",
+                "把这个日期改成英文简写",
+                "date",
+                "Feb 29, 2024",
+            ),
+            ("1+1", "算一下", "arithmetic", "1+1=2"),
+            ("100*85%", "算一下", "percent", "100*85%=85"),
+        ] {
+            assert_eq!(
+                expand_selection(selected, spoken, &[]).as_deref(),
+                Some(expected),
+                "{selected} / {spoken}"
+            );
+            assert_eq!(expand_selection(selected, spoken, &[category.into()]), None);
+        }
+        for (expr, command) in [
+            ("1+1", "计算并解释过程"),
+            ("1+1", "乘以二"),
+            ("10+", "2"),
+            ("订单1+1", "计算结果"),
+            ("1/0", "算一下"),
+            ("(1+2", "算一下"),
+            ("2024-02-29", "算一下"),
+            ("1 2+3", "算一下"),
+            ("1+1=3", "等于多少"),
+        ] {
+            assert_eq!(
+                expand_selection(expr, command, &[]),
+                None,
+                "{expr} / {command}"
+            );
+        }
+    }
 
     #[test]
     fn recognizes_spoken_amount_requests_only_as_complete_commands() {
